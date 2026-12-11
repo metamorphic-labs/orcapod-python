@@ -194,6 +194,13 @@ class TestGroupByMemoization:
         assert sorted(table.column("n").to_pylist()) == [2, 2]
 
 
+# ``GroupBy``'s own methods, which the legacy shape builds on: the legacy shape
+# is patched onto ``GroupBy`` itself for a job run, since a job refuses an
+# operator subclass (custom operators are not supported for now, ITL-2269).
+_GROUP_BY_PROCESS = GroupBy.unary_static_process
+_GROUP_BY_OUTPUT_SCHEMA = GroupBy.unary_output_schema
+
+
 class _LegacyGroupBy(GroupBy):
     """``GroupBy`` with the output shape of v0.2.0, before ITL-955 and ITL-1070.
 
@@ -220,7 +227,7 @@ class _LegacyGroupBy(GroupBy):
         Returns:
             The grouped stream in the legacy shape.
         """
-        grouped = super().unary_static_process(stream)
+        grouped = _GROUP_BY_PROCESS(self, stream)
         table = grouped.as_table(columns={"source": True, "system_tags": True})
         tag_columns, _ = stream.keys()
         non_key = [c for c in tag_columns if c not in self.by]
@@ -258,8 +265,8 @@ class _LegacyGroupBy(GroupBy):
         Returns:
             The ``(tag_schema, data_schema)`` pair of the legacy shape.
         """
-        tag_schema, data_schema = super().unary_output_schema(
-            stream, columns=columns, all_info=all_info
+        tag_schema, data_schema = _GROUP_BY_OUTPUT_SCHEMA(
+            self, stream, columns=columns, all_info=all_info
         )
         in_tags, _ = stream.output_schema()
         moved = {k: list[v] for k, v in in_tags.items() if k not in self.by}
@@ -304,13 +311,26 @@ class TestStoreWrittenByV020:
         out = _LegacyGroupBy(by=["subject", "date"])(session_source_factory())
         assert out.keys() == (("subject", "date"), ("probe", "path"))
 
-    def test_rerun_on_old_store_does_not_recompute(self, store, session_source_factory):
+    def test_rerun_on_old_store_does_not_recompute(
+        self, store, session_source_factory, monkeypatch
+    ):
         """A store written with the legacy shape serves the new one without recomputing."""
-        before = self._run(
-            store, session_source_factory(), _LegacyGroupBy(by=["subject", "date"])
-        )
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                GroupBy, "unary_static_process", _LegacyGroupBy.unary_static_process
+            )
+            patch.setattr(
+                GroupBy, "unary_output_schema", _LegacyGroupBy.unary_output_schema
+            )
+            before = self._run(
+                store, session_source_factory(), GroupBy(by=["subject", "date"])
+            )
+            old_counter = before.nodes["counter"]
+            assert before.nodes["agg"].keys() == (
+                ("subject", "date"),
+                ("probe", "path"),
+            )
         assert len(_CALLS["path"]) == 2
-        old_counter = before.nodes["counter"]
         assert old_counter.keys()[0] == ("subject", "date")
 
         _CALLS["path"].clear()

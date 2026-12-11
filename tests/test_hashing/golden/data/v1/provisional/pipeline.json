@@ -49,10 +49,10 @@
     "_tag_source_id::65dce1d2f45e53ee8ca443ce84a42415855cb65e9aaf39fec732bfce77d818fc::65dce1d2f45e53ee8ca443ce84a42415855cb65e9aaf39fec732bfce77d818fc",
     "_tag_record_id::65dce1d2f45e53ee8ca443ce84a42415855cb65e9aaf39fec732bfce77d818fc::65dce1d2f45e53ee8ca443ce84a42415855cb65e9aaf39fec732bfce77d818fc"
   ],
-  "default_source_ids.as_source[function_node].content_hash": "semantic_v1:574af50ad86f6dcaf58b33f064c8aa2d95d8b1ec8865b8851fbfa4c15626a0ea",
-  "default_source_ids.as_source[function_node].source_id": "derived_v1:golden_default_source_ids:content_hash_v1:2e3fa83aff829fabc42ace2c19337e600ec41994f27f60e0f259bace6cb96a90",
-  "default_source_ids.as_source[operator_node].content_hash": "semantic_v1:b738e4b573096cfaae27e530ff9170e0e914627dbb85fdf4af4662fba01b7833",
-  "default_source_ids.as_source[operator_node].source_id": "derived_v1:golden_default_source_ids:content_hash_v1:cbe219860d7e9f406c6f8c9fdfd2cbd008bb1fcf20cbfa3b208b7c934b93ea8f",
+  "default_source_ids.as_source[function_node].content_hash": "semantic_v1:ec1a1d8e83faeabd4d2867de66ed06226a4255994ea103e7fd8db6bb8274208d",
+  "default_source_ids.as_source[function_node].source_id": "derived_v1:golden_default_source_ids:content_hash_v1:2e3fa83aff829fabc42ace2c19337e600ec41994f27f60e0f259bace6cb96a90:node_hash_v1:931f08d068391d8b1e691bb91d4670fb17ee97902d6f7814793604b28a3c0055",
+  "default_source_ids.as_source[operator_node].content_hash": "semantic_v1:49bdd4c9dbb7ca09fca17426eb9804e2c520b392d6f5cebe354c52db959e19db",
+  "default_source_ids.as_source[operator_node].source_id": "derived_v1:golden_default_source_ids:content_hash_v1:cbe219860d7e9f406c6f8c9fdfd2cbd008bb1fcf20cbfa3b208b7c934b93ea8f:node_hash_v1:70acdaae5d2227d584c43f2fb2a9fa97309aacdc82f684adcbcc275d1e0f857c",
   "explode_index.content_hash": "content_hash_v1:55352cd0bdef0e8a15e9fa928f3f4f46ffbfda0c149f5a126ad7ca1cf678f69b",
   "explode_index.pipeline_hash": "semantic_v1:b4ca82d210539c6ad02cd8488f565276b1186c26c38a0fa69942b7dec09f3b0c",
   "explode_index.row[{\"cohort\":\"a\",\"position\":0,\"run\":1}]._tag_record_id::dab98f48a718e85e316082fd5a04d74e9d3a3a061e5f62c76edaeb3ce14fc885::dab98f48a718e85e316082fd5a04d74e9d3a3a061e5f62c76edaeb3ce14fc885": "row_0[0]",
@@ -240,12 +240,12 @@
   "filter_job.table[golden_filter_step_job/_result/golden_adjust/dff0617f9fe7bc2e6d071f4da43376bf59044ed9929bcce9812e9917bc95d39c/v0/python.function.v1/rev1/rdb_v1].input_data_hashes": [
     "arrow_v1:0000026b8369e60be10e43dd72a0be4e8d93a992f827cd6baab33909331dcdaeea8b64"
   ],
-  "filter_job.table[golden_filter_step_job/golden_adjust/dff0617f9fe7bc2e6d071f4da43376bf59044ed9929bcce9812e9917bc95d39c/v0/python.function.v1/schema:1b55d0d2cce6651fc52aed3a13227619ae3ba68ecd21f99ebfde5d68e56f4fa2/pdb_v2].instance_ids": [
+  "filter_job.table[golden_filter_step_job/golden_adjust/dff0617f9fe7bc2e6d071f4da43376bf59044ed9929bcce9812e9917bc95d39c/v0/python.function.v1/schema:1b55d0d2cce6651fc52aed3a13227619ae3ba68ecd21f99ebfde5d68e56f4fa2/pdb_v3].instance_ids": [
     "arrow_v1:00000221755088ee9838adaf67b9f9301cf889ff767d5ebca640d1fb6efb45cc28dc50"
   ],
   "filter_job.table_paths": [
     "golden_filter_step_job/_result/golden_adjust/dff0617f9fe7bc2e6d071f4da43376bf59044ed9929bcce9812e9917bc95d39c/v0/python.function.v1/rev1/rdb_v1",
-    "golden_filter_step_job/golden_adjust/dff0617f9fe7bc2e6d071f4da43376bf59044ed9929bcce9812e9917bc95d39c/v0/python.function.v1/schema:1b55d0d2cce6651fc52aed3a13227619ae3ba68ecd21f99ebfde5d68e56f4fa2/pdb_v2"
+    "golden_filter_step_job/golden_adjust/dff0617f9fe7bc2e6d071f4da43376bf59044ed9929bcce9812e9917bc95d39c/v0/python.function.v1/schema:1b55d0d2cce6651fc52aed3a13227619ae3ba68ecd21f99ebfde5d68e56f4fa2/pdb_v3"
   ],
   "group_by.content_hash": "content_hash_v1:46a230d775bed72799bc24d7d594a70cb1af87e6b2b48c85d7fd9b58a11dcb7b",
   "group_by.pipeline_hash": "semantic_v1:562c181244bf34d6d60fd1d00cae54a85855ea2d0a50a5354a388bd441370c20",
@@ -597,12 +597,12 @@
   "polars_filter_expr_job.table[golden_filter_job/_result/golden_adjust/dff0617f9fe7bc2e6d071f4da43376bf59044ed9929bcce9812e9917bc95d39c/v0/python.function.v1/rev1/rdb_v1].input_data_hashes": [
     "arrow_v1:0000026b8369e60be10e43dd72a0be4e8d93a992f827cd6baab33909331dcdaeea8b64"
   ],
-  "polars_filter_expr_job.table[golden_filter_job/golden_adjust/dff0617f9fe7bc2e6d071f4da43376bf59044ed9929bcce9812e9917bc95d39c/v0/python.function.v1/schema:d41530868bebc0f11662b61d07ec45e0ae6bcee9b9602116392a103444a02cb7/pdb_v2].instance_ids": [
+  "polars_filter_expr_job.table[golden_filter_job/golden_adjust/dff0617f9fe7bc2e6d071f4da43376bf59044ed9929bcce9812e9917bc95d39c/v0/python.function.v1/schema:d41530868bebc0f11662b61d07ec45e0ae6bcee9b9602116392a103444a02cb7/pdb_v3].instance_ids": [
     "arrow_v1:000002116d85cae9eb021f9dce0473d3dd51804b96676fb373dff2e7e11f74ea503d48"
   ],
   "polars_filter_expr_job.table_paths": [
     "golden_filter_job/_result/golden_adjust/dff0617f9fe7bc2e6d071f4da43376bf59044ed9929bcce9812e9917bc95d39c/v0/python.function.v1/rev1/rdb_v1",
-    "golden_filter_job/golden_adjust/dff0617f9fe7bc2e6d071f4da43376bf59044ed9929bcce9812e9917bc95d39c/v0/python.function.v1/schema:d41530868bebc0f11662b61d07ec45e0ae6bcee9b9602116392a103444a02cb7/pdb_v2"
+    "golden_filter_job/golden_adjust/dff0617f9fe7bc2e6d071f4da43376bf59044ed9929bcce9812e9917bc95d39c/v0/python.function.v1/schema:d41530868bebc0f11662b61d07ec45e0ae6bcee9b9602116392a103444a02cb7/pdb_v3"
   ],
   "rejoin.filtered_branch.content_hash": "content_hash_v1:bd822976f20fe36d6aecabc6100a650329f18544a5bbd4ffcc6dd4103398fc2f",
   "rejoin.filtered_branch.pipeline_hash": "semantic_v1:f8dbbb7abf6b97e191fc156f042d031d5ba10c538d5486645741c5191116ad8c",
@@ -1577,14 +1577,14 @@
     "arrow_v1:0000023401f1ce40c8cfdd6e4f343d7ffdcd51c1f0521f44cf6030e27e1ca0da154616",
     "arrow_v1:000002d1c5b49de38ef6efc552c2a47b8ab59dd267f8eb55d91814edee99b1b52acc65"
   ],
-  "rejoin_job.table[golden_rejoin_job/golden_ratio/43ebfd98b0b9497b3b820bb330f4727dd540e67883fd7588fdd98d1f176733b3/v0/python.function.v1/schema:2940d188693a284739b066b85def5c18e849c85c1de5fc9a3444d6dfbb25e7ba/pdb_v2].instance_ids": [
+  "rejoin_job.table[golden_rejoin_job/golden_ratio/43ebfd98b0b9497b3b820bb330f4727dd540e67883fd7588fdd98d1f176733b3/v0/python.function.v1/schema:2940d188693a284739b066b85def5c18e849c85c1de5fc9a3444d6dfbb25e7ba/pdb_v3].instance_ids": [
     "arrow_v1:00000220b650bf7d360cb349e14a6118f03000bb6505cf436fa2fc5a87509a3e0b687d",
     "arrow_v1:00000291d84b7660fc176e0749dad86a95d88abf0c40096e17f8de38a81ac59611906f",
     "arrow_v1:000002b1be55546ea4161b66fb240ac0ce8a46e4cda69e43c91145000aad8143620d9a"
   ],
   "rejoin_job.table_paths": [
     "golden_rejoin_job/_result/golden_ratio/43ebfd98b0b9497b3b820bb330f4727dd540e67883fd7588fdd98d1f176733b3/v0/python.function.v1/rev1/rdb_v1",
-    "golden_rejoin_job/golden_ratio/43ebfd98b0b9497b3b820bb330f4727dd540e67883fd7588fdd98d1f176733b3/v0/python.function.v1/schema:2940d188693a284739b066b85def5c18e849c85c1de5fc9a3444d6dfbb25e7ba/pdb_v2"
+    "golden_rejoin_job/golden_ratio/43ebfd98b0b9497b3b820bb330f4727dd540e67883fd7588fdd98d1f176733b3/v0/python.function.v1/schema:2940d188693a284739b066b85def5c18e849c85c1de5fc9a3444d6dfbb25e7ba/pdb_v3"
   ],
   "rejoin_job_async.node[SelectDataColumns].content_hash": "content_hash_v1:ea21c665a12cc88cbe850738fd5c9fd8660a12026c69c6063f194138005339b3",
   "rejoin_job_async.node[SelectDataColumns].pipeline_hash": "semantic_v1:646655f033644fd96e1c1ea0fd56af969e3afe16c76b1cb176aa343a3d2ebbe5",
@@ -1681,13 +1681,13 @@
     "arrow_v1:0000023401f1ce40c8cfdd6e4f343d7ffdcd51c1f0521f44cf6030e27e1ca0da154616",
     "arrow_v1:000002d1c5b49de38ef6efc552c2a47b8ab59dd267f8eb55d91814edee99b1b52acc65"
   ],
-  "rejoin_job_async.table[golden_rejoin_job/golden_ratio/43ebfd98b0b9497b3b820bb330f4727dd540e67883fd7588fdd98d1f176733b3/v0/python.function.v1/schema:2940d188693a284739b066b85def5c18e849c85c1de5fc9a3444d6dfbb25e7ba/pdb_v2].instance_ids": [
+  "rejoin_job_async.table[golden_rejoin_job/golden_ratio/43ebfd98b0b9497b3b820bb330f4727dd540e67883fd7588fdd98d1f176733b3/v0/python.function.v1/schema:2940d188693a284739b066b85def5c18e849c85c1de5fc9a3444d6dfbb25e7ba/pdb_v3].instance_ids": [
     "arrow_v1:00000220b650bf7d360cb349e14a6118f03000bb6505cf436fa2fc5a87509a3e0b687d",
     "arrow_v1:00000291d84b7660fc176e0749dad86a95d88abf0c40096e17f8de38a81ac59611906f",
     "arrow_v1:000002b1be55546ea4161b66fb240ac0ce8a46e4cda69e43c91145000aad8143620d9a"
   ],
   "rejoin_job_async.table_paths": [
     "golden_rejoin_job/_result/golden_ratio/43ebfd98b0b9497b3b820bb330f4727dd540e67883fd7588fdd98d1f176733b3/v0/python.function.v1/rev1/rdb_v1",
-    "golden_rejoin_job/golden_ratio/43ebfd98b0b9497b3b820bb330f4727dd540e67883fd7588fdd98d1f176733b3/v0/python.function.v1/schema:2940d188693a284739b066b85def5c18e849c85c1de5fc9a3444d6dfbb25e7ba/pdb_v2"
+    "golden_rejoin_job/golden_ratio/43ebfd98b0b9497b3b820bb330f4727dd540e67883fd7588fdd98d1f176733b3/v0/python.function.v1/schema:2940d188693a284739b066b85def5c18e849c85c1de5fc9a3444d6dfbb25e7ba/pdb_v3"
   ]
 }

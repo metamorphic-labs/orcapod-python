@@ -1,6 +1,7 @@
 from .base import RootSource
 from .arrow_table_source import ArrowTableSource
 from .cached_source import CachedSource
+from .constant_source import Constant
 from .csv_source import CSVSource
 from .data_frame_source import DataFrameSource
 from .db_table_source import DBTableSource
@@ -20,6 +21,7 @@ __all__ = [
     "RootSource",
     "ArrowTableSource",
     "CachedSource",
+    "Constant",
     "CSVSource",
     "DataFrameSource",
     "DBTableSource",

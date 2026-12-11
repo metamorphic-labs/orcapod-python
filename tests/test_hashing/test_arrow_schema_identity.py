@@ -505,7 +505,7 @@ def test_the_async_run_stores_where_and_as_the_sync_run_does(
 # ITL-1280: ``node.stored_source()`` rebuilt its Arrow schema from Python types before a run,
 # widening narrow ints and floats, giving a timestamp UTC microseconds and raising on a
 # decimal. Its types now are its origin's, before and after rows are stored.
-AS_SOURCE_TYPES: dict[str, pa.Array[Any]] = {
+STORED_SOURCE_TYPES: dict[str, pa.Array[Any]] = {
     "int8": pa.array([1, 2], pa.int8()),
     "int32": pa.array([1, 2], pa.int32()),
     "uint16": pa.array([1, 2], pa.uint16()),
@@ -525,7 +525,7 @@ def _plus_one(w: float) -> float:
 
 def _stored_source_cases() -> list[Any]:
     cases = []
-    for type_name in AS_SOURCE_TYPES:
+    for type_name in STORED_SOURCE_TYPES:
         for role, node_kind in (
             ("tag", "operator"),
             ("tag", "function"),
@@ -558,7 +558,7 @@ def test_stored_source_has_its_origins_types_before_and_after_a_run(
     """Tag ``g`` or data ``x`` of the type, beside a second tag and data column."""
     import asyncio
 
-    column = AS_SOURCE_TYPES[type_name]
+    column = STORED_SOURCE_TYPES[type_name]
     g = column if role == "tag" else pa.array([1, 2], pa.int64())
     x = column if role == "data" else pa.array([1, 2], pa.int64())
     table = pa.Table.from_arrays(

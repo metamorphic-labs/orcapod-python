@@ -316,7 +316,7 @@ job.run()
 for name in sorted(job.nodes):
     record(f"job:{name}", job.nodes[name])
 for name in ("scaled", "totals"):
-    record(f"job_as_source:{name}", job.nodes[name].as_source())
+    record(f"job_as_source:{name}", job.nodes[name].stored_source())
 job2 = PipelineJob(name="diffjob", database=dbase)
 build(job2)
 job2.run(load_only=True)

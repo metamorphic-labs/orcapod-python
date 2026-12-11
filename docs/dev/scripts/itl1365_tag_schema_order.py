@@ -181,7 +181,7 @@ def main(out: Path, load_from: Path | None) -> None:
                 )
                 entry["loaded_other_job_nodes"] = _job_nodes(loaded)
                 entry["loaded_other_stored_rows"] = _rows(
-                    loaded.nodes["doubled"].as_source().as_table(all_info=True)
+                    loaded.nodes["doubled"].stored_source().as_table(all_info=True)
                 )
         summary[kind] = entry
     (out / "summary.json").write_text(json.dumps(summary, indent=1, default=str))

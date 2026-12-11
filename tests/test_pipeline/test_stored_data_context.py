@@ -2,7 +2,7 @@
 
 Orcapod v0.3 writes the data context key ``std:v1:default`` into the column
 ``__data_context`` of every table it stores, and every table moved to a new layout
-(the last path component): ``pdb_v2``, ``rdb_v1``, ``tdb_v2``, ``odb_v3``, ``sdb_v2``.
+(the last path component): ``pdb_v3``, ``rdb_v1``, ``tdb_v2``, ``odb_v4``, ``sdb_v2``.
 
 - Rows of the current data context are the current entries. Rows of another data context
   in the same table are never returned or reused, are left unchanged, and are reported
@@ -51,7 +51,7 @@ from orcapod.pipeline import AsyncPipelineOrchestrator, SyncPipelineOrchestrator
 from orcapod.side_effects import SideEffectPod, sink_pod
 from orcapod.sources import ArrowTableSource, DictSource
 from orcapod.core.streams import ViewStatus
-from orcapod.types import CacheMode, NodeConfig
+from orcapod.types import CacheMode
 
 Orchestrator = SyncPipelineOrchestrator | AsyncPipelineOrchestrator
 Store = InMemoryArrowDatabase | DeltaTableDatabase
@@ -207,13 +207,13 @@ def old_layout_path(path: tuple[str, ...]) -> tuple[str, ...]:
     no revision component (``rev1``, ITL-1259).
     """
     layout = path[-1]
-    renamed = {"pdb_v2": "pdb_v1", "rdb_v1": "rdb_v2", "tdb_v2": "tdb_v1"}
+    renamed = {"pdb_v3": "pdb_v1", "rdb_v1": "rdb_v2", "tdb_v2": "tdb_v1"}
     if layout == "rdb_v1":
         assert path[-2] == "rev1", path
         return path[:-2] + ("rdb_v2",)
     if layout in renamed:
         return path[:-1] + (renamed[layout],)
-    assert layout in ("odb_v3", "sdb_v2"), path
+    assert layout in ("odb_v4", "sdb_v2"), path
     return path[:-1]
 
 
@@ -342,7 +342,7 @@ def table_path(store: Store, layout: str) -> tuple[str, ...]:
     return path
 
 
-LAYOUTS = ("pdb_v2", "rdb_v1", "odb_v3", "sdb_v2", "tdb_v2")
+LAYOUTS = ("pdb_v3", "rdb_v1", "odb_v4", "sdb_v2", "tdb_v2")
 
 
 # ---------------------------------------------------------------------------
@@ -718,10 +718,8 @@ class TestOldLayout:
         longer exist.
         """
         import orcapod.errors
-        from orcapod.types import NodeConfig
 
         assert not hasattr(orcapod.errors, "SchemaVersionError")
-        assert "ignore_schema" not in NodeConfig.__dataclass_fields__
         with pytest.raises(ModuleNotFoundError):
             __import__("orcapod.migrations")
 
@@ -890,7 +888,7 @@ class TestRowsOfAnotherDataContext:
             for r in caplog.records
             if "another data context" in r.getMessage()
         ]
-        for layout in ("pdb_v2", "odb_v3"):
+        for layout in ("pdb_v3", "odb_v4"):
             path = "/".join(table_path(store, layout))
             (report,) = [r for r in reports if repr(path) in r]
             assert report.startswith("Skipped 2 rows of stored table")
@@ -1095,7 +1093,7 @@ class TestSideEffectFunctionNodes:
         assert snapshot(store) == before
         assert info.value.found_context == OTHER
         assert sorted(path[-1] for path in info.value.record_paths) == [
-            "pdb_v2",
+            "pdb_v3",
             "rdb_v1",
         ]
 
@@ -1188,8 +1186,10 @@ class TestSideEffectFunctionNodes:
             # The node checks its (clean) stores when it first reads them.
             assert job.nodes["notify"].get_all_records() is None
 
+        # A function that takes the invocation context cannot be ephemeral
+        # (ITL-2184), but the job gives every function node its ephemeral database,
+        # and the node checks it before any delivery.
         job.set_ephemeral_database(ephemeral)
-        job.apply_node_config(NodeConfig(is_result_ephemeral=True))
         with pytest.raises(SideEffectLogDataContextError) as info:
             _ = job.run()
 
@@ -1597,7 +1597,7 @@ class TestStoredDataContexts:
         path = table_path(store, layout)
         assert stored_data_contexts(reopened(store), path) == {CURRENT: 2}
 
-    @pytest.mark.parametrize("layout", ["pdb_v2", "rdb_v1", "odb_v3", "sdb_v2"])
+    @pytest.mark.parametrize("layout", ["pdb_v3", "rdb_v1", "odb_v4", "sdb_v2"])
     def test_table_holding_two_data_contexts(
         self, new_store: Callable[[], Store], layout: str
     ):

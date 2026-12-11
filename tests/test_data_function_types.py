@@ -49,7 +49,6 @@ from orcapod.system_constants import (
     RESULT_DB_SCHEMA_VERSION,
     constants,
 )
-from orcapod.types import NodeConfig
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = REPO_ROOT / "scripts" / "data_function_types.py"
@@ -245,7 +244,7 @@ def test_a_job_writes_its_result_and_pipeline_tables_at_the_declared_paths(
     # The pipeline table carries no revision.
     assert pipeline[0][-(len(uri) + 2) : -2] == uri[:-1] + ("python.function.v1",)
     assert pipeline[0][-2].startswith("schema:")
-    assert pipeline[0][-1] == PIPELINE_DB_SCHEMA_VERSION == "pdb_v2"
+    assert pipeline[0][-1] == PIPELINE_DB_SCHEMA_VERSION == "pdb_v3"
     assert "rev1" not in pipeline[0]
     assert _stored_columns(database, result[0]) == _expected_result_columns(
         PythonDataFunction(fn, output_keys=keys)
@@ -355,10 +354,9 @@ def test_a_job_joins_legacy_ephemeral_results_with_current_results(
                     record_id_columns=["k", "j"],
                 ),
                 label="fn",
+                ephemeral=write_ephemeral,
             )
         job.set_ephemeral_database(ephemeral)
-        if write_ephemeral:
-            job.apply_node_config(NodeConfig(is_result_ephemeral=True))
         assert job.run(orchestrator=orchestrator()).ok
         return job
 

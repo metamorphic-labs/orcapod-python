@@ -857,6 +857,7 @@ def test_function_node_stored_node_uri_from_descriptor():
         "content_hash": f"{SEMANTIC_HASH_LABEL}:abc",
         "pipeline_hash": f"{SEMANTIC_HASH_LABEL}:def",
         "table_scope": "pipeline_hash",
+        "ephemeral": False,
         "node_uri": ["add_one", "v0", "python.function.v1", "schema_repr"],
         "output_schema": {"tag": {"x": "int64"}, "data": {"result": "int64"}},
         "data_context_key": "std:v1:default",

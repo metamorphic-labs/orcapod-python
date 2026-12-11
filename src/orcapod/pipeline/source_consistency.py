@@ -12,6 +12,7 @@ from orcapod.errors import (
     SourceSpecMismatchError,
     live_input_cycle_error,
 )
+from orcapod.utils.marked_job_guard import MarkableJobProtocol
 from orcapod.utils.schema_utils import arrow_schema_identity
 
 if TYPE_CHECKING:
@@ -166,10 +167,51 @@ def _saved_dependency(
     return matching[0] if matching else None
 
 
+def owning_job(stream: object) -> MarkableJobProtocol | None:
+    """The job whose mark refuses a job node's or source slot's uses, or ``None``.
+
+    A slot names the job it is bound in (a slot a compile or template import
+    released belongs to no job once that operation completed; until then, that
+    job, or the operation's mark once the job is gone), a run-holding node the job
+    it was compiled or loaded in; any other stream belongs to no job.
+    """
+    from orcapod.core.nodes.source_node import SourceJobNode
+    from orcapod.core.nodes.staleness import RunHoldingNode
+
+    if isinstance(stream, SourceJobNode):
+        return stream._owning_job()  # pyright: ignore[reportPrivateUsage]  # the slot's owning job
+    if isinstance(stream, RunHoldingNode):
+        return stream._owning_job()  # pyright: ignore[reportPrivateUsage]  # the node's owning job, or its mark
+    return None
+
+
+def refuse_use_of_interrupted_job(stream: object, action: str) -> None:
+    """Refuse ``action`` on a node or slot whose job an interruption marked.
+
+    The check of the live binding walk (``require_live_source_bindings``, which
+    also follows a stored-result source to its live origin and a stream to its
+    upstreams), so a stream outside the job that reads one of its nodes refuses;
+    the nodes' own public members ask the job through their base
+    (``RefusesWhenJobMarked``; ITL-2210, developer decision INTERRUPT-B).
+
+    Args:
+        stream: The node, slot or other stream.
+        action: What is refused, as the message says it ("read a node of").
+
+    Raises:
+        RuntimeError: If the owning job is marked, naming that job.
+    """
+    job = owning_job(stream)
+    if job is not None:
+        job._refuse_use_if_interrupted(action)  # pyright: ignore[reportPrivateUsage]  # the job's one mark
+
+
 def _binding_dependency(
     streams: Iterable[StreamProtocol],
     binding: _Binding | None = None,
     rebinding: Rebinding = (),
+    *,
+    inspecting: bool = False,
 ) -> StreamProtocol | StoredBindingDependency | None:
     """Walk live and stored-result dependencies before a read resolves them.
 
@@ -222,6 +264,10 @@ def _binding_dependency(
             )
         if key in visited:
             continue
+        # A node or slot of a job an interruption marked is not read (ITL-2210);
+        # an inspection walks its declared structure only.
+        if not inspecting:
+            refuse_use_of_interrupted_job(stream, "read a node of")
         active[identity] = stream
         pending.append((stream, current_binding, True))
         if (
@@ -276,10 +322,22 @@ def independent_source_dependency(
 
 
 def require_live_source_bindings(
-    streams: Iterable[StreamProtocol], rebinding: Rebinding = ()
+    streams: Iterable[StreamProtocol],
+    rebinding: Rebinding = (),
+    *,
+    inspecting: bool = False,
 ) -> None:
-    """Check live bindings before resolving schemas or hashes, reading rows or running."""
-    _binding_dependency(streams, rebinding=rebinding)
+    """Check live bindings before resolving schemas or hashes, reading rows or running.
+
+    Args:
+        streams: The streams whose bindings are checked.
+        rebinding: Slots paired with the streams a bind in progress gives them.
+        inspecting: The walk serves an inspection member (a schema, an identity,
+            a run flag), which reads only declared structure: a node of a job an
+            interruption marked is walked, not refused (ITL-2210). Every member
+            the walk does not make, a user callback included, still refuses.
+    """
+    _binding_dependency(streams, rebinding=rebinding, inspecting=inspecting)
 
 
 def invocation_source_uses(invocations: Iterable[PodInvocation]) -> Iterable[SourceUse]:

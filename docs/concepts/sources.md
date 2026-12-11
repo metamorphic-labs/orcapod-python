@@ -867,6 +867,85 @@ integer, date and microsecond timestamp keys. Range bounds support integers, dat
 microsecond timestamps. A gap or a condition on a later key column prevents this
 optimization. Timestamps in other units still use scan filters.
 
+**Tuples of key values.** Memberships of two columns, `col("probe").is_in(["A", "B"])` and
+`col("unit_id").is_in([5, 9, 12])`, keep every combination of the two sets: their cross
+product. When `unit_id` is unique only within a `probe` and the rows wanted are
+`("A", 5)`, `("A", 9)` and `("B", 12)`, those two memberships also read `("A", 12)`,
+`("B", 5)` and `("B", 9)`. `cols(...).is_in(...)` (`orcapod.types`) restricts several columns
+together, exactly to a set of tuples:
+
+<!-- docs-test: skip -->
+```python
+from orcapod.sources import SpiralDBTableSource
+from orcapod.types import cols
+
+# A keyed table with the columns probe, timestamp, unit_id and spike_count.
+units = SpiralDBTableSource("my-project-123456", "unit_activity", dataset="my_dataset")
+wanted = units.where(cols("probe", "unit_id").is_in({("A", 5), ("A", 9), ("B", 12)}))
+```
+
+Each tuple holds one value per column, in the order the columns are named. The order of the
+columns and of the tuples never counts: `cols("unit_id", "probe").is_in({(5, "A"), ...})`
+is the same restriction. Each value follows the rules of `col(c).is_in` (exactly of its
+column's type, never `None`, no `-0.0` or NaN); an empty set or a tuple of another length is
+refused. It combines with every other condition of `where`, in one call or across chained
+calls: `col("unit_id").is_in([5, 12])` after it keeps `("A", 5)` and `("B", 12)`. SpiralDB
+reads one point range per tuple over the leading key columns the conditions fix together
+(tuples, equalities and memberships, in whatever order `where` was given them): with key
+`(probe, unit_id)` exactly the wanted keys are read. With key
+`(probe, timestamp, unit_id)` only `probe` is a key prefix. Tuples that share a prefix share
+one range. A range on the key column right after the prefix (`col("timestamp") >= start`,
+`< stop`; with several bounds, the tightest) narrows each tuple's range too, so only that
+window of each wanted probe is read. Without such a range the scan may also filter on the
+values each column outside the prefix may hold (`unit_id` in `{5, 9, 12}`), so only those
+rows are transferred; a column's filter is left out when the SDK cannot encode its values
+or they exceed the scan's shared budget of 512 membership equalities. Either way the whole tuple is matched exactly after the read, on the
+values as stored (dates and timestamps by their stored counts), before any `limit`. Only a
+source's `where` takes this form (`SpiralDBTableSource`, and `PollingSource`, below);
+`filter` refuses it. Conditions
+joined by `|` are not taken (a follow-up may add them).
+
+**A join in a job reads only the keys it can match.** A view that joins a small input (a
+node's results for a few units, a short list of probes) with a large keyed table would read
+every row of the table, although only the rows whose join keys the small input holds can
+be matched. In a job, the table is instead read after the small input is complete, with
+`cols(...).is_in(...)` over the small input's key tuples:
+
+<!-- docs-test: skip -->
+```python
+import orcapod as op
+from orcapod.sources import SpiralDBTableSource
+
+units = SpiralDBTableSource(
+    "my-project-123456", "unit_activity", dataset="my_dataset", max_rows=None
+)
+job = op.PipelineJob(name="views", database=op.databases.InMemoryArrowDatabase())
+with job:
+    results = summarize.pod(probes, label="results")  # a few (probe, unit_id) rows
+    results.join(units, label="view")
+job.run()  # reads only the units' rows of the probes and units in `results`
+```
+
+The join's rows, record ids, system tags, source info tokens, hashes and stored rows are
+exactly those of a whole read; only the order the join's rows come out in can differ (a join
+promises no row order: sort its table, or compare rows as a set). The restriction is an
+execution detail. It appears in no hash, saved job, `condition` of the source or
+`RunSummary`, and it is combined with the table's own `where()`. The table node's own output
+is still the whole table, read only if it is read. A job pushes the keys only in this case:
+a `SpiralDBTableSource` with `max_rows=None`, no `limit`, and record IDs that
+include the table's primary key and need no extra validation, whose one consumer is a
+`Join` of two inputs,
+joined on tag columns that are all integers, strings, binary values, booleans, dates or
+microsecond timestamps (never floats, whose `0.0` and `-0.0` a join matches), and a small
+input of at most 65,536 rows with at most 256 distinct key tuples that can be
+represented in a scan restriction. With a finite `max_scan_bytes`, the combined
+restriction must name the leading primary-key column, and the source's own
+restriction must be empty or already name that column. This preserves the scan
+budget check on the original read. In all other cases, the source is read with
+its original restriction. To rule it out when diagnosing, turn it off on the
+orchestrator: `job.run(orchestrator=op.SyncPipelineOrchestrator(join_key_pushdown=False))`
+(or `AsyncPipelineOrchestrator(join_key_pushdown=False)`).
+
 Use `filter` for float ranges. Orcapod evaluates `filter` after the read, treating `0.0` and
 `-0.0` as equal and all NaNs as one value ordered after every number. `where` pushes the
 condition into SpiralDB, whose IEEE 754 total order puts `-0.0` below `0.0`. For example,
@@ -1003,7 +1082,7 @@ print(Condition.of(day=day, started=started, recorded=recorded))
   A column already restricted to another value is refused, as is a column the table
   does not have, `None` (a null equals nothing) and
   `where()` with no condition. Everything else of the source is carried over: the pinned
-  table version, `limit`, `max_rows`, the tags and data-tags, `tags_as_data`, the key
+  table version, `limit`, `max_rows`, `max_scan_bytes`, the tags and data-tags, `tags_as_data`, the key
   columns, the source id and the label. The original source is not changed.
 - **Set membership.** Use `where(col("sensor_id").is_in([106, 107]))` to read rows
   with any of the named values. You can combine membership with equalities, ranges or
@@ -1024,6 +1103,16 @@ print(Condition.of(day=day, started=started, recorded=recorded))
   A wide range can transfer many nonmatching rows. When a locally checked membership
   has no usable range or other pushed predicate, the source may scan the entire table.
   `max_rows` caps matching output rows. It does not cap the rows SpiralDB transfers.
+- **A restriction that plans no key range.** When nothing in the restriction fixes or
+  bounds the table's leading key column, SpiralDB has no key range to read: it scans the
+  whole table and filters it. Before such a read starts, the source checks SpiralDB's
+  estimate of the planned scan against `max_scan_bytes` (512 MiB by default, the
+  service's budget for one request) and raises `SpiralDBScanTooLargeError` (a
+  `SourceTooLargeError`) above it, naming the leading key column. Fix that column by an
+  equality or a one-value membership, or bound it by a range; pass
+  `max_scan_bytes=None` to the source for an intended full scan. When SpiralDB gives
+  no estimate, the read goes on with a `SpiralDBScanEstimateWarning`. A read with a key
+  range, an unrestricted read (`max_rows` governs it) and `head()` are not checked.
 - **Exact values.** An integer column takes a Python `int`, a float column takes a Python
   `float`, a date column takes a `datetime.date`, and a timestamp column takes a
   `datetime.datetime`. A float column without a logical type also takes a Python `int`.
@@ -1161,6 +1250,39 @@ whose schema is known without a scan.
   one run.
 - A table that has only its key columns (for example one never written to) has no data
   column and cannot be a source.
+
+#### A restriction that defines a source
+
+A restriction usually only chooses which rows one run reads, and publishing a job
+(`PipelineRepository.publish`) leaves it out. Sometimes the restriction is what a source
+is: a dataset defined as some rows of a larger table, with a name of its own. Say so with
+`restriction_defines_source=True`; it needs a `source_id` (the dataset is not the table,
+so it does not take the table's name) and a `where=` or a `limit=`:
+
+<!-- docs-test: skip -->
+```python
+calibration = SpiralDBTableSource(
+    "my-project-123456",
+    "sensor_reading",
+    dataset="my_dataset",
+    where={"site_id": 2},
+    source_id="calibration_readings",
+    restriction_defines_source=True,
+)
+one_sensor = calibration.where(sensor_id=106)  # a run restriction on top
+```
+
+A publication keeps the defining restriction (`where=` and `limit=` given when the source
+was built) and leaves out the conditions a later `where()` added, so a job over
+`one_sensor` publishes `calibration` as it was built. The source's saved configuration holds
+the definition apart (`defining_restriction`), and `restriction_defines_source` reads the
+flag. The definition is still part of no hash: the given `source_id` is what tells this
+dataset apart from the table.
+
+When `limit=` is part of the definition, the first rows matching that definition form
+the dataset. A later `where()` raises `ValueError` because filtering before the limit
+could select rows outside that dataset. Use a downstream `Filter` to select rows from
+the defined dataset as part of the pipeline.
 
 #### The schema of a Spiral table
 
@@ -1490,14 +1612,12 @@ forms: its identity may change in a later release.
 and presents them as a new source. You get one by calling `stored_source()` on the node, for
 example `job.bmi.stored_source()`. This is useful for chaining pipeline stages: run a
 job, then use one of its outputs as the input of a new pipeline.
-`as_source()` is a deprecated alias of `stored_source()`, on a node and on an entry of
-`discover_function_results`: it returns the same source and issues a `FutureWarning`.
 
-The default source id includes the job's name and the node's content hash, for example
-`derived_v1:analysis/nightly:content_hash_v1:<hex>`. Job name components are joined with `/`.
-A missing or empty job name, or a name component containing `/` or `:`, requires an
-explicit `source_id`. Jobs with the same name and node content hash get the same default
-id across databases.
+The default source id includes the job's name, the node's content hash and the writer hash
+its rows hold, for example `derived_v1:analysis/nightly:content_hash_v1:<hex>:node_hash_v1:<hex>`.
+Job name components are joined with `/`. A missing or empty job name, or a name component
+containing `/` or `:`, requires an explicit `source_id`. Jobs with the same name, node content
+hash and writer hash get the same default id across databases.
 
 The origin's stored tables keep their provenance. The derived source creates one system-tag
 pair from its own source id and the row's folded upstream system tags. Every data column
@@ -1706,6 +1826,90 @@ Only a source can do this. An operator rearranges rows and columns, and every da
 emits was already a data value of its input; turning a tag value into a data value creates
 new data, which is what a source is for.
 
+### `Constant`: values every row receives
+
+A function sometimes needs a value that is the same for every row: a threshold, a mode, a
+scale. `Constant` is a named source of one row with no tag column and one data column per
+value. Its name, the first argument, is required.
+Given to a function pod beside a stream with tags, the pod's automatic join is a cross
+product, so every row receives the values. A value is data like any other: it enters each
+row's hash, so stored results stay correct when it changes.
+
+```python
+import pyarrow as pa
+
+from orcapod import function_pod
+from orcapod.sources import ArrowTableSource, Constant
+
+
+@function_pod(output_keys="score")
+def score(brightness: float, threshold: float, mode: str) -> float:
+    factor = 2.0 if mode == "fast" else 1.0
+    return (brightness - threshold) * factor
+
+
+images = ArrowTableSource(
+    pa.table(
+        {
+            "subject": ["m1", "m1", "m2"],
+            "session": [1, 2, 1],
+            "brightness": [0.75, 1.25, 1.5],
+            "exposure": [10, 20, 30],
+        }
+    ),
+    tag_columns=["subject", "session"],
+    tag_only_columns=True,
+    infer_nullable=True,
+    source_id="images",
+)
+settings = Constant("settings", threshold=0.5, mode="fast")
+scores = score.pod(images, settings)
+print(scores.as_table().sort_by([("subject", "ascending"), ("session", "ascending")]).to_pylist())
+# [{'subject': 'm1', 'session': 1, 'score': 0.5}, {'subject': 'm1', 'session': 2, 'score': 1.5}, {'subject': 'm2', 'session': 1, 'score': 2.0}]
+print(settings.keys())
+# ((), ('mode', 'threshold'))
+print(settings.source_id)
+# constant_v1:settings
+```
+
+The rules:
+
+- The name is the source's name: the source id is `constant_v1:<name>`, and in a job the
+  name is the source's slot.
+- A value is exactly a `bool`, `int`, `float`, `str` or `bytes` (Arrow `bool`, `int64`,
+  `double`, `large_string`, `large_binary`), and every column is non-nullable. Anything
+  else is refused when the `Constant` is built, as is an `int` outside the `int64` range.
+  A NaN or infinite `float` is accepted.
+- The columns are in name order, whatever order the values are given in, so the order of
+  the keywords changes nothing. Values are given as keywords or as one mapping, never
+  both; the mapping form is for a name a keyword cannot spell.
+- The row's record id is an opaque identifier derived from the hash of its values (names,
+  Arrow types and values, `arrow_v1:<hex>`), so `True`, `1` and `1.0` give three record
+  ids. Values are compared as Orcapod hashes them: `-0.0` gives the record id of `0.0`,
+  and every NaN the same one; the value itself is stored as given. The source's content
+  hash is an address (its source id and schema), not the values.
+- **Build a `Constant` once and reuse the object.** Two `Constant`s built separately with
+  one name are two objects for one source, which a job refuses
+  (`InconsistentSourceError`), even when their values are equal.
+- A `Constant` is never cached: `CachedSource` refuses one (`ValueError`), also beneath
+  a proxy or another cache and in a saved job (a cache over a proxy bound to a `Constant`
+  later refuses every read), since a cache kept under the name would
+  hold the rows of every value given that name.
+
+```python
+same = Constant("settings", {"mode": "fast", "threshold": 0.5})
+print(same is settings, same.content_hash() == settings.content_hash())
+# False True
+odd = Constant("odd", {"with space": "x", "limit": float("inf")})
+print(odd.as_table().to_pylist())
+# [{'limit': inf, 'with space': 'x'}]
+```
+
+The slot of a `Constant` takes another value with `bind`:
+`job.bind(sources={"settings": Constant("settings", threshold=2.0, mode="fast")})` gives
+it the new value, and the next `job.run()` computes the job's steps again with it; binding
+back the first value and calling `job.run()` serves its rows from the stored results. `Constant` is provisional (below).
+
 ### Provisional sources
 
 Data context v1 freezes the hashes of Orcapod at the 0.4.0 release. A provisional source is
@@ -1718,12 +1922,13 @@ of its rows and of every step downstream of it, which then compute their results
 from orcapod.sources import PROVISIONAL_SOURCES
 
 print(sorted(PROVISIONAL_SOURCES))
-# ['DerivedSource', 'PollingSource']
+# ['Constant', 'DerivedSource', 'PollingSource']
 ```
 
 | Source | What is still open |
 |---|---|
 | `PollingSource` | Its default source id hashes the implementation's identity. Its provisional content hash holds the source id, implementation identity, sorted tag names and record ID columns. The tag and data schemas, including data-tags, enter the pipeline hash. |
+| `Constant` | Its identity, its record ids and its value types (ITL-2213) |
 | `DerivedSource`, both forms | the plain form (`node.stored_source()`) hashes its full source id, Arrow schema identity, empty key tuple and record-id policy (ITL-1564); the `tags_as_data` form changed just before this release (ITL-1317) |
 
 So everything built on a `DerivedSource`, whether it came from `node.stored_source()` or from
@@ -1817,6 +2022,37 @@ below it runs) polls it again, and a poll that fails again raises, as it did bef
 check existed; a run whose nodes are all current proceeds. Reading a polling source's held
 rows after a failed check is ITL-1139.
 
+**How long a `PollingSource` polls (ITL-2253).** By default a sync run (`job.run()`)
+reads a polling source by polling it once. An async run (`await job.run_async()`) runs the source's polling
+loop, which by default is live: it polls every `PollingConfig.interval` seconds and ends
+only when `duration` elapses (`duration=0`, the default, never elapses), an error or
+overrun limit is reached, or the run is cancelled. So an async run over a backend that
+has run out of rows does not end on its own. For a backend that is finite, set
+`PollingConfig(stop_when_idle=True)`: the loop then ends at the first poll that finds no
+new rows (`poll()` returns `False`, or `fetch()` returns no rows), after passing on every
+row fetched. A sync read of such a source (the start-of-run check, `job.run()`,
+`node.run()`, `as_table()`) also polls and fetches until a poll finds no new rows, so
+the sync and the async run give the same rows; a positive `duration` caps that sync
+read in wall-clock seconds too, counted from before its first poll. On both paths
+`duration` prevents new polls after expiry, including async ticks and retries.
+A `poll()` or `fetch()` already running is allowed to finish, so a hard deadline
+needs a timeout in the backend itself.
+An empty fetch (`{}`, columns of empty lists, an empty Arrow table) is no new rows
+when its column names are valid for the source. A backend with no rows at all gives zero
+rows of its declared schema on both paths (without the option, a sync read of a source
+that has fetched no rows raises `ValueError`). `duration` and the error and overrun
+limits still apply to the async loop, and an exception that is not transient (a
+`CursorInvalidatedError`, a schema mismatch) ends it at once. The backend's `close()`
+runs to its end even when the run is cancelled while it closes. With `stop_when_idle`,
+the last active reader closes the backend after an async iterator exits. This covers
+sync and async readers of the source and its `where()` views. Reads that start during
+shutdown or after an idle close raise `RuntimeError` before polling or fetching.
+Use `head()` to inspect held rows after idle shutdown. To poll again, build a new
+source with a working backend.
+This is the async
+route of the polling source itself; a `CachedSource` or `DerivedSource` over it reads
+it with sync reads. A saved job keeps the option with the source's `polling_config`.
+
 A source that takes in new data keeps its record id rule. Without key columns, a
 row's record id comes from its position, so a row that moves (a reorder or rows inserted
 before it) gets another id and is recorded as a new entry; its function result is still reused, because
@@ -1832,6 +2068,81 @@ default. For a source with `tag_columns=["site", "event", "region"]`, set
 `event`. A job saves this setting with the source and preserves the tag roles in its
 loaded schema. To resume reading from that source, rebuild it with
 `PollingSource.from_config()` using its trusted config, then bind it to the loaded job.
+
+### Restricting a `PollingSource`
+
+`PollingSource.where(...)` restricts a polling source as `SpiralDBTableSource.where` restricts
+a table (ITL-2254): the same `Condition`, the same forms (equalities, `col(c).is_in(...)`,
+`cols(a, b).is_in(tuples)`, ranges of integer, timestamp and date columns) and the same
+refusals. It is a restriction, not an operator: the restricted source has the unrestricted
+one's source id, content hash, pipeline hash, schema, system tags and record ids, and adds no
+step to a pipeline. Every batch `fetch()` returns is matched exactly, in Orcapod, before its
+rows are committed, on the sync and the async path alike; the implementation is not told the
+condition and still fetches every row. A batch is checked whole first, so a key polled again
+is refused even when its row does not match. A float value matches `-0.0` as well as `0.0`,
+as `filter` compares floats. The condition is checked against the declared schema, so the
+implementation must declare one (`impl.schema()`).
+
+```python
+import pyarrow as pa
+from orcapod.sources import PollingSource
+from orcapod.types import Cursor, cols
+
+
+class ServiceList:
+    """A service returning (unit, trial) pairs in batches."""
+
+    batches = [
+        {"unit": ["a", "a", "b"], "trial": [1, 2, 1], "score": [0.5, 1.5, 2.5]},
+        {"unit": ["b", "c"], "trial": [2, 1], "score": [3.5, 4.5]},
+    ]
+
+    def identity(self):
+        return "service-list"
+
+    def to_config(self):
+        return None
+
+    @classmethod
+    def from_config(cls, config):
+        return cls()
+
+    def schema(self):
+        return pa.schema(
+            [("unit", pa.large_string()), ("trial", pa.int64()), ("score", pa.float64())]
+        )
+
+    async def poll(self, cursor=None):
+        return (cursor.value if cursor else 0) < len(self.batches)
+
+    async def fetch(self, cursor=None):
+        index = cursor.value if cursor else 0
+        return Cursor(value=index + 1), self.batches[index]
+
+    async def close(self):
+        pass
+
+
+service = PollingSource(
+    ServiceList(),
+    tag_columns=["unit", "trial"],
+    record_id_columns=["unit", "trial"],
+    tag_only_columns=True,
+    source_id="service_list",
+)
+wanted = service.where(cols("unit", "trial").is_in({("a", 1), ("b", 2)}))
+for _ in range(2):
+    wanted.check_for_new_data()
+print(sorted(wanted.as_table().to_pylist(), key=lambda r: r["unit"]))
+# [{'unit': 'a', 'trial': 1, 'score': 0.5}, {'unit': 'b', 'trial': 2, 'score': 3.5}]
+print(wanted.content_hash() == service.content_hash())
+# True
+```
+
+Only the pairs asked for are kept, never `(a, 2)` or `(b, 1)`, which
+`where(unit=["a", "b"], trial=[1, 2])` would also keep. A job saves the condition with the
+source (`where` in its config) and reports it in `RunSummary.conditions`, and one source is
+read under one restriction in a pipeline, as for a SpiralDB table.
 
 ## How sources add provenance columns
 

@@ -631,10 +631,7 @@ class TestRayExecutorInitialization:
         mock_ray.remote = fake_remote
 
         with patch.dict("sys.modules", {"ray": mock_ray}):
-            executor = RayExecutor.__new__(RayExecutor)
-            executor._remote_opts = {}
-            executor._remote_fn_cache = {}
-            executor._remote_fn_cache_lock = __import__("threading").Lock()
+            executor = RayExecutor()
 
             fn_a = executor._get_remote_fn(mock_ray, "transform_a")
             fn_b = executor._get_remote_fn(mock_ray, "transform_b")
@@ -672,10 +669,7 @@ class TestRayExecutorInitialization:
         mock_ray.remote = fake_remote
 
         with patch.dict("sys.modules", {"ray": mock_ray}):
-            executor = RayExecutor.__new__(RayExecutor)
-            executor._remote_opts = {}
-            executor._remote_fn_cache = {}
-            executor._remote_fn_cache_lock = __import__("threading").Lock()
+            executor = RayExecutor()
 
             executor._get_remote_fn(mock_ray, "compute_features")
 

@@ -101,7 +101,7 @@ def _join_job(
 
 
 def _operator_table(store: ArrowDatabaseProtocol) -> pa.Table:
-    """The one stored operator cache table (``odb_v3``)."""
+    """The one stored operator cache table (``odb_v4``)."""
     paths = [p for p in store.list_table_paths() if p[-1] == OPERATOR_DB_SCHEMA_VERSION]
     assert len(paths) == 1, paths
     table = store.get_all_records(paths[0])
@@ -543,12 +543,14 @@ def test_operator_storage_keeps_one_declared_token_schema(
 
     assert len(store.list_table_paths()) == 1
     path = store.list_table_paths()[0]
-    assert path[-1] == "odb_v3"
+    assert path[-1] == "odb_v4"
     stored = store.get_all_records(path, record_id_column="_record_hash")
     assert stored is not None
     assert stored.num_rows == 2
     assert stored.schema.field("_source_x") == schema.field("_source_x")
-    preimage = stored.select([*schema.names, constants.NODE_CONTENT_HASH_COL])
+    preimage = stored.select(
+        [*schema.names, constants.NODE_CONTENT_HASH_COL, constants.NODE_HASH_COL]
+    )
     for i, saved in enumerate(stored["_record_hash"].to_pylist()):
         assert (
             node.data_context.arrow_hasher.hash_table(
@@ -600,7 +602,11 @@ def test_merge_join_cache_keeps_declared_system_tag_fields(
     assert sorted(cast("list[int]", stored["k"].to_pylist())) == [1, 2]
     assert stored.schema.field(system_tag.name).equals(system_tag, check_metadata=True)
     preimage = stored.select(
-        [*node.arrow_schema().names, constants.NODE_CONTENT_HASH_COL]
+        [
+            *node.arrow_schema().names,
+            constants.NODE_CONTENT_HASH_COL,
+            constants.NODE_HASH_COL,
+        ]
     )
     assert [
         node.data_context.arrow_hasher.hash_table(

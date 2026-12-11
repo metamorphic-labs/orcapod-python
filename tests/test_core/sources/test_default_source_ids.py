@@ -251,7 +251,8 @@ def test_default_names_the_job_and_node_content(label, tags_as_data):
     another_database = _job(("project", "first"), InMemoryArrowDatabase())
     a, b, c = (job.nodes[label] for job in (first, second, another_database))
     assert a.content_hash() == b.content_hash() == c.content_hash()
-    labelled_hash = a.content_hash().to_string()
+    assert a.node_hash() == b.node_hash() == c.node_hash()
+    labelled_hash = f"{a.content_hash().to_string()}:{a.node_hash().to_string()}"
     derived = a.stored_source(tags_as_data=tags_as_data)
     assert derived.source_id == f"derived_v1:project/first:{labelled_hash}"
     assert b.stored_source().source_id == f"derived_v1:project/second:{labelled_hash}"
@@ -313,7 +314,9 @@ def test_unsafe_job_name_requires_an_explicit_source_id(name):
 @pytest.mark.parametrize("name", [("project/part",), ("",)])
 def test_invalid_path_components_cannot_contribute_to_a_default_id(name):
     with pytest.raises(ValueError, match="give the source a source_id"):
-        derived_source_name(name, _function_node().content_hash())
+        derived_source_name(
+            name, _function_node().content_hash(), _function_node().node_hash()
+        )
 
 
 def _log_operator_rows(
@@ -591,7 +594,7 @@ async def test_plain_source_reads_stored_rows_sync_and_async():
 
 
 @pytest.mark.parametrize("make_node", NODES, ids=NODE_IDS)
-class TestAsSourceDefaultSourceId:
+class TestStoredSourceDefaultSourceId:
     def test_without_a_job_an_explicit_source_id_is_required(self, make_node):
         node = make_node()
         with pytest.raises(ValueError, match="give the source a source_id"):

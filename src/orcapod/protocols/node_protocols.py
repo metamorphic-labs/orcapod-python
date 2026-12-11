@@ -25,7 +25,7 @@ if TYPE_CHECKING:
         StreamProtocol,
         TagProtocol,
     )
-    from orcapod.types import ContentHash, NodeConfig
+    from orcapod.types import ContentHash
 
 
 class _NodeIdentityProtocol(Protocol):
@@ -99,10 +99,9 @@ class FunctionNodeProtocol(_NodeIdentityProtocol, Protocol):
         ...
 
     @property
-    def node_config(self) -> "NodeConfig": ...
-
-    @node_config.setter
-    def node_config(self, value: "NodeConfig") -> None: ...
+    def ephemeral(self) -> bool:
+        """Whether the node's new results are held for the session only (ITL-2184)."""
+        ...
 
     def execute(
         self,
@@ -128,9 +127,8 @@ class FunctionNodeProtocol(_NodeIdentityProtocol, Protocol):
     def set_ephemeral_database(self, database: "ArrowDatabaseProtocol | None") -> None:
         """Assign or remove the ephemeral result database for this node.
 
-        Pass an ``ArrowDatabaseProtocol`` to attach the database.
-        Pass ``None`` to detach it — the node falls back to persistent-only
-        behaviour for subsequent writes. No-op for node types that do not
+        Pass an ``ArrowDatabaseProtocol`` to attach the database. Pass ``None`` to
+        detach it, which an ephemeral node refuses. No-op for node types that do not
         support ephemeral result storage (e.g. blueprint ``FunctionNode``).
         """
         ...

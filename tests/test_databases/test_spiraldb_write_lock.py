@@ -47,7 +47,7 @@ from orcapod.protocols.core_protocols import (
 from orcapod.protocols.observability_protocols import DataExecutionLoggerProtocol
 from orcapod.side_effects import SideEffectJobNode, SideEffectPod, sink_pod
 from orcapod.sources import ArrowTableSource
-from orcapod.types import CacheMode, NodeConfig
+from orcapod.types import CacheMode
 from tests.test_databases import fake_spiral_sdk as fake
 from tests.test_databases.test_spiraldb_writable_runs import (
     ENTRIES,
@@ -178,7 +178,7 @@ def _run_side_effect(job: PipelineJob, entry: str) -> None:
 
 # The tables a side-effect node reads to decide what it delivers: a sink's invocation
 # log; a context-taking function's pipeline and result tables.
-LOG_LAYOUTS = ("tdb_v2", "pdb_v2", "rdb_v1")
+LOG_LAYOUTS = ("tdb_v2", "pdb_v3", "rdb_v1")
 
 
 def _operator_cache_job(database: Any) -> PipelineJob:
@@ -204,9 +204,8 @@ def _ephemeral_job(database: Any) -> PipelineJob:
     """A job whose function results are ephemeral, kept in ``database``."""
     job = PipelineJob(name=JOB, database=_database("other"))
     with job:
-        combine.pod(_source(), label="combine")
+        combine.pod(_source(), label="combine", ephemeral=True)
     job.set_ephemeral_database(database)
-    job.nodes["combine"].node_config = NodeConfig(is_result_ephemeral=True)
     return job
 
 

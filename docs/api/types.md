@@ -26,6 +26,10 @@ identity may change in a later release.
 
 ::: orcapod.types.ColumnRef
 
+::: orcapod.types.cols
+
+::: orcapod.types.ColumnsRef
+
 ::: orcapod.types.Explanation
 
 ::: orcapod.types.SourceReading
@@ -77,8 +81,6 @@ identity may change in a later release.
 ::: orcapod.types.PipelineConfig
 
 ::: orcapod.types.PodConfig
-
-::: orcapod.types.NodeConfig
 
 ::: orcapod.types.CacheMode
 

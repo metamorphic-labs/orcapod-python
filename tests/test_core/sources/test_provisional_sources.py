@@ -94,10 +94,15 @@ def test_the_list_and_the_markers_agree() -> None:
         and issubclass(obj, RootSource)
     }
     marked = {name for name, cls in exported.items() if cls.__dict__.get("PROVISIONAL")}
-    assert marked == set(PROVISIONAL_SOURCES) == {"PollingSource", "DerivedSource"}
+    assert (
+        marked
+        == set(PROVISIONAL_SOURCES)
+        == {"PollingSource", "DerivedSource", "Constant"}
+    )
     assert dict(PROVISIONAL_SOURCES) == {
         "PollingSource": "ITL-1316",
         "DerivedSource": "ITL-1317",
+        "Constant": "ITL-2213",
     }
 
 

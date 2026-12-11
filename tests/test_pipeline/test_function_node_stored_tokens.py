@@ -12,7 +12,6 @@ from orcapod.core.nodes.function_node import FunctionJobNode
 from orcapod.core.row_ids import INSTANCE_ID_COL, RECORD_ID_COL
 from orcapod.databases import DeltaTableDatabase, InMemoryArrowDatabase
 from orcapod.errors import StoredTableSchemaError
-from orcapod.types import NodeConfig
 from orcapod.protocols.database_protocols import ArrowDatabaseProtocol
 from orcapod.sources import ArrowTableSource
 from orcapod.system_constants import (
@@ -71,12 +70,13 @@ def _job(
 ) -> PipelineJob:
     job = PipelineJob(name="stored_tokens", database=database)
     with job:
-        node = (_wyx if reverse else _xyw).pod(_source(), label="collide")
+        node = (_wyx if reverse else _xyw).pod(
+            _source(), label="collide", ephemeral=ephemeral is not None
+        )
         if downstream:
-            _ = _consume.pod(node, label="consumer")
+            _ = _consume.pod(node, label="consumer", ephemeral=ephemeral is not None)
     if ephemeral is not None:
         job.set_ephemeral_database(ephemeral)
-        job.apply_node_config(NodeConfig(is_result_ephemeral=True))
     return job
 
 
@@ -213,7 +213,7 @@ def test_pre_rename_pipeline_table_is_refused(mode: str) -> None:
         for path in database.list_table_paths()
         if path[-1] == PIPELINE_DB_SCHEMA_VERSION
     ]
-    assert path[-1] == "pdb_v2"
+    assert path[-1] == "pdb_v3"
     records = database.get_all_records(path)
     assert records is not None
     previous = records.rename_columns(
@@ -229,7 +229,7 @@ def test_pre_rename_pipeline_table_is_refused(mode: str) -> None:
     seeded = old_database.get_all_records(path)
     assert seeded is not None
     fresh = _job(old_database)
-    error = r"Incompatible input source-info columns.*pdb_v2.*_source_x.*Rebuild"
+    error = r"Incompatible input source-info columns.*pdb_v3.*_source_x.*Rebuild"
     with pytest.raises(StoredTableSchemaError, match=error):
         _ = _node(fresh, "collide").get_all_records(all_info=True)
     for load_only in (True, False):

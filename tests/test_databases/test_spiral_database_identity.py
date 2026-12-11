@@ -21,7 +21,7 @@ from orcapod.databases.spiraldb_keyed import identity as names
 
 H = "0123456789abcdef" * 4
 RESULT = ("my_fn", H, "v0", "python.function.v1", "rev1", "rdb_v1")
-PIPELINE = ("my_fn", H, "v0", "python.function.v1", f"schema:{H}", "pdb_v2")
+PIPELINE = ("my_fn", H, "v0", "python.function.v1", f"schema:{H}", "pdb_v3")
 NAME = re.compile(r"^o1_[a-z0-9_]{1,96}_[0-9a-f]{64}$")
 
 
@@ -140,11 +140,11 @@ def test_the_metadata_record() -> None:
         "orcapod.path": json.dumps(
             list(PIPELINE), ensure_ascii=False, separators=(",", ":")
         ).encode(),
-        "orcapod.layout": b"pdb_v2",
+        "orcapod.layout": b"pdb_v3",
         "orcapod.data_context": b"std:v1:default",
     }
     found = names.read_table_identity_metadata(record)
-    assert found == names.TableRecord(PIPELINE, "pdb_v2", "std:v1:default")
+    assert found == names.TableRecord(PIPELINE, "pdb_v3", "std:v1:default")
     assert found is not None
     names.require_table_path(found, PIPELINE)
 
@@ -317,7 +317,7 @@ _OUTSIDE = [
 _INSIDE = [
     ("rdb_v1",),
     ("base", "part", "rdb_v1"),
-    ("run", " ", "é", '"', "\u2028", "a.b:c", "pdb_v2"),
+    ("run", " ", "é", '"', "\u2028", "a.b:c", "pdb_v3"),
 ]
 
 
@@ -401,7 +401,7 @@ class _ShiftingPath(Sequence[str]):
     @overload
     def __getitem__(self, index: slice) -> Sequence[str]: ...
     def __getitem__(self, index: int | slice) -> str | Sequence[str]:
-        """``rdb_v1`` as the last component on the first read, ``pdb_v2`` later."""
+        """``rdb_v1`` as the last component on the first read, ``pdb_v3`` later."""
         if isinstance(index, slice):
             return [self[i] for i in range(2)][index]
         if index < 0:
@@ -411,7 +411,7 @@ class _ShiftingPath(Sequence[str]):
         if index == 0:
             return "base"
         self.reads += 1
-        return "rdb_v1" if self.reads == 1 else "pdb_v2"
+        return "rdb_v1" if self.reads == 1 else "pdb_v3"
 
 
 def test_the_layout_is_the_last_component_of_the_path_recorded() -> None:

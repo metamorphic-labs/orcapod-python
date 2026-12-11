@@ -988,6 +988,7 @@ class TestNodeOrigin:
         assert copied.source_id == node.stored_source().source_id
         assert (
             copied.source_id == f"derived_v1:stage1:{node.content_hash().to_string()}"
+            f":{node.node_hash().to_string()}"
         )
         assert copied.to_config()["source_name_given"] is False
 
@@ -1017,7 +1018,10 @@ class TestNodeOrigin:
         node = job.nodes["upper"]
         plain = node.stored_source()
         assert plain.keys() == node.keys()
-        assert plain.source_id == f"derived_v1:stage1:{node.content_hash().to_string()}"
+        assert plain.source_id == (
+            f"derived_v1:stage1:{node.content_hash().to_string()}"
+            f":{node.node_hash().to_string()}"
+        )
         assert len(_prefixed(plain.as_table(all_info=True), "_tag_")) == 2
 
 

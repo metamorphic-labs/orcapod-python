@@ -104,7 +104,7 @@ def test_execution_node_protocols_require_identity_accessors(missing):
         node_type="source",
         node_uri=(),
         pipeline_path=(),
-        node_config=None,
+        ephemeral=False,
         execute=operation,
         async_execute=operation,
         attach_databases=operation,

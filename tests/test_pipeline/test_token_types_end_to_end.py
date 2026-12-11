@@ -164,10 +164,10 @@ def _counting(name: str, x: Any, w: Any) -> Any:
 
 
 def _stored(database: InMemoryArrowDatabase, function: str) -> pa.Table:
-    """The pipeline table (``pdb_v2``) of the function named ``function``."""
+    """The pipeline table (``pdb_v3``) of the function named ``function``."""
     database.flush()
     (path,) = [
-        p for p in database.list_sources() if p[-1] == "pdb_v2" and function in p
+        p for p in database.list_sources() if p[-1] == "pdb_v3" and function in p
     ]
     records = database.get_all_records(path, record_id_column=KEY)
     assert records is not None
@@ -213,6 +213,7 @@ def _check_record_ids(stored: pa.Table) -> None:
             ContentHash.from_prefixed_digest(row["__node_content_hash"]),
             ContentHash.from_prefixed_digest(row["__pipeline_instance_id"]),
             uuid.UUID(bytes=row["__data_id"]),
+            node_hash=ContentHash.from_prefixed_digest(row["__node_hash"]),
         ).to_prefixed_digest()
         assert row["__pipeline_record_id"] == record
         assert row[KEY] == record

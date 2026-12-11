@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import math
 from collections.abc import Mapping, Sequence
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, ClassVar
@@ -10,6 +9,13 @@ from typing import TYPE_CHECKING, Any, ClassVar
 import pyarrow as pa
 
 from orcapod.channels import ReadableChannel, WritableChannel
+from orcapod.core.constant_values import (
+    CONSTANT_VALUE_TYPES,
+    ConstantValue,
+    checked_constant_value,
+    saved_constant_value,
+    saved_form,
+)
 from orcapod.core.data_tags import stream_data_tags
 from orcapod.core.datagrams import Tag
 from orcapod.core.operators.base import UnaryOperator
@@ -27,32 +33,18 @@ from orcapod.semantic_types._schema_conversion import arrow_table_for_rows
 if TYPE_CHECKING:
     from orcapod.protocols.semantic_types_protocols import TypeConverterProtocol
 
-TagConstant = bool | int | float | str | bytes
+TagConstant = ConstantValue
 """A value ``AddTags`` accepts: its exact Python type is the tag's declared type."""
-
-_ACCEPTED_TYPES: dict[str, type] = {
-    "bool": bool,
-    "int": int,
-    "float": float,
-    "str": str,
-    "bytes": bytes,
-}
-"""The accepted value types by their saved-config token."""
-
-_INT64_MIN = -(2**63)
-_INT64_MAX = 2**63 - 1
 
 
 def _checked_value(value: object) -> TagConstant:
     """Return ``value`` if it can be the constant value of a tag.
 
-    The value's exact type must be ``bool``, ``int``, ``float``, ``str`` or
-    ``bytes``: that type is the tag's declared type, mapped to Arrow by the data
-    context's type converter (``int64``, ``double``, ``bool``, ``large_string``,
-    ``large_binary``), so no type is inferred from data. A subclass of one of
-    them (other than ``bool``, which is its own type) is refused, as are
-    ``None`` (no type) and every other type. The caller names the tag in the
-    error.
+    The rule is the shared one, ``constant_values.checked_constant_value``: the value's
+    exact type must be ``bool``, ``int``, ``float``, ``str`` or ``bytes``, mapped to
+    Arrow by the data context's type converter (``int64``, ``double``, ``bool``,
+    ``large_string``, ``large_binary``), so no type is inferred from data. The caller
+    names the tag in the error.
 
     Args:
         value: The tag's value.
@@ -65,19 +57,16 @@ def _checked_value(value: object) -> TagConstant:
         ValueError: When an ``int`` is outside the ``int64`` range, or a
             ``float`` is NaN or infinite.
     """
-    if type(value) not in _ACCEPTED_TYPES.values():
+    try:
+        return checked_constant_value(value)
+    except TypeError as error:
         raise TypeError(
-            f"a value of type {type(value).__name__!r} is not accepted; "
-            + "a constant tag value must be a bool, int, float, str or bytes"
-        )
-    if type(value) is int and not _INT64_MIN <= value <= _INT64_MAX:
-        raise ValueError(f"the int value {value} is outside the int64 range")
-    if type(value) is float and not math.isfinite(value):
-        raise ValueError(
-            f"the float value {value} is not accepted; "
-            + "a constant tag value must be finite"
-        )
-    return value  # pyright: ignore[reportReturnType]  # checked above
+            f"{error}; a constant tag value must be a bool, int, float, str or bytes"
+        ) from None
+    except ValueError as error:
+        if type(value) is float:
+            raise ValueError(f"{error}; a constant tag value must be finite") from None
+        raise
 
 
 class AddTags(UnaryOperator):
@@ -177,7 +166,7 @@ class AddTags(UnaryOperator):
                 {
                     "name": name,
                     "type": type(value).__name__,
-                    "value": value.hex() if isinstance(value, bytes) else value,
+                    "value": saved_form(value),
                 }
                 for name, value in self._tags.items()
             ]
@@ -200,14 +189,9 @@ class AddTags(UnaryOperator):
         tags: dict[str, TagConstant] = {}
         for entry in config.get("config", {}).get("tags", []):
             token = entry["type"]
-            if token not in _ACCEPTED_TYPES:
+            if token not in CONSTANT_VALUE_TYPES:
                 raise ValueError(f"AddTags: unknown saved tag type {token!r}")
-            value = entry["value"]
-            tags[entry["name"]] = (
-                bytes.fromhex(value)
-                if token == "bytes"
-                else _ACCEPTED_TYPES[token](value)
-            )
+            tags[entry["name"]] = saved_constant_value(token, entry["value"])
         return cls(tags)
 
     def _constants(self, converter: TypeConverterProtocol, num_rows: int) -> pa.Table:

@@ -137,6 +137,7 @@ def build(
     sessions_first: bool = False,
     fold: str = "group",
     name: str = "prov",
+    ephemeral_rates: bool = False,
 ) -> PipelineJob:
     """The test pipeline: units filtered (``depth_um < 500``, which removes ``row_5``),
     joined with sessions (``row_6`` has no session), a per-unit function with two outputs
@@ -149,6 +150,7 @@ def build(
         sessions_first: Give the join its inputs in the other argument order.
         fold: ``"group"`` or ``"batch"``.
         name: The job's name.
+        ephemeral_rates: Hold the per-unit function's results for the session only.
     """
     job = PipelineJob(name=name, database=DeltaTableDatabase(root / "store"))
     with job:
@@ -156,7 +158,7 @@ def build(
         left = SelectDataColumns(["n_spikes"])(kept)
         right = SelectDataColumns(["duration_s"])(sessions())
         joined = Join()(right, left) if sessions_first else Join()(left, right)
-        unit_rates = rates.pod(joined, label="unit_rates")
+        unit_rates = rates.pod(joined, label="unit_rates", ephemeral=ephemeral_rates)
         if fold == "group":
             folded = GroupBy(["session", "subject"])(unit_rates)
         else:
@@ -506,12 +508,9 @@ def test_reader_of_a_loaded_node_reads_its_ephemeral_results(tmp_path: Path) -> 
     """A loaded node has no pod to build an ephemeral cached pod from; the provenance
     reader still reads the attached ephemeral database (internal reader, CodeRabbit
     thread on PR 530)."""
-    from orcapod.types import NodeConfig
-
-    job = build(tmp_path)
+    job = build(tmp_path, ephemeral_rates=True)
     ephemeral = DeltaTableDatabase(tmp_path / "ephemeral")
     job.set_ephemeral_database(ephemeral)
-    job.nodes["unit_rates"].node_config = NodeConfig(is_result_ephemeral=True)
     job.run()
     _, live = job.nodes["unit_rates"]._stored_provenance()
     assert live is not None and live.num_rows == 4  # u0 and u2 share one
@@ -532,12 +531,9 @@ def test_a_loaded_node_refreshes_its_ephemeral_results_before_reading(
     ephemeral result table it reads without an ephemeral cached pod included (a Delta
     handle could hold an older version). Probe: ``DeltaTableDatabase``'s own
     ``refresh_table`` and ``get_all_records`` calls, by database and path."""
-    from orcapod.types import NodeConfig
-
-    job = build(tmp_path)
+    job = build(tmp_path, ephemeral_rates=True)
     ephemeral = DeltaTableDatabase(tmp_path / "ephemeral")
     job.set_ephemeral_database(ephemeral)
-    job.nodes["unit_rates"].node_config = NodeConfig(is_result_ephemeral=True)
     job.run()
     job.save(tmp_path / "job.json")
     loaded = load(tmp_path)

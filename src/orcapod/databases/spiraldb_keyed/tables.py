@@ -142,7 +142,9 @@ class RunState:
     every later lookup of the scope.
 
     Attributes:
-        acquire_lock: Acquires the scope's write lock, on first use only.
+        acquire_lock: Acquires the scope's write lock, on first use only. Returns
+            whether it acquired a shared ``WriteLock`` and forgot the scope's reads:
+            a write judged before then is judged again (ITL-2257).
         lock: Guards the key index and the catalog, and serializes writes.
         keys_by_table: The keys each table holds, by table id. A first append keeps
             its Arrow key column. The first lookup builds a set from that column,
@@ -156,7 +158,8 @@ class RunState:
         catalog_attempted: Whether a listing has already been attempted in the scope.
         commits: Counts every append's start and its end (odd while one is in
             flight): a snapshot opened at an even count equal to the count now holds
-            every append the scope's connectors made.
+            every append the scope's connectors made. ``forget_reads`` moves it on
+            (never back), so no snapshot opened before it is current after it.
         rows_by_table: The stored rows of each table a read of the run read whole
             (oldest first, within ``KEPT_ROWS_BUDGET_BYTES``),
             by table id, as the service returned them: kept only from a snapshot that
@@ -168,7 +171,7 @@ class RunState:
         ids_by_name: The table id each name was resolved to in the run.
     """
 
-    acquire_lock: Callable[[], None]
+    acquire_lock: Callable[[], bool]
     lock: threading.RLock = field(default_factory=threading.RLock)
     keys_by_table: dict[str, set[bytes] | pa.ChunkedArray[Any]] = field(
         default_factory=dict
@@ -203,7 +206,10 @@ class RunState:
             self.table_ids.clear()
             self.catalog = None
             self.catalog_attempted = False
-            self.commits = 0
+            # Never reset: a read whose snapshot was opened before now, and that ends
+            # after, must not be taken for current (``_snapshot_is_current``). Two
+            # keep the count even, as with no append in flight.
+            self.commits += 2
             self.rows_by_table.clear()
             self.found_by_id.clear()
             self.ids_by_name.clear()
@@ -222,6 +228,9 @@ class _KeyedTable(Protocol):
 
     @property
     def resource_id(self) -> str: ...
+
+    @property
+    def version_id(self) -> str: ...
 
     @property
     def key_columns(self) -> tuple[str, ...]: ...
@@ -310,6 +319,11 @@ class _LazySnapshot:
     def resource_id(self) -> str:
         """Return the known table ID without opening the snapshot."""
         return self._table_id
+
+    @property
+    def version_id(self) -> str:
+        """Return the version of the snapshot, opening it on first use."""
+        return self.open().version_id
 
     @property
     def key_columns(self) -> tuple[str, ...]:
@@ -1263,7 +1277,7 @@ class SpiralDBTables:
         with self.write_scope(invocation=True):
             state = self._run_state
             assert state is not None
-            state.acquire_lock()
+            _ = state.acquire_lock()
 
     def detach_run(self, state: RunState) -> None:
         """Leave the scope ``attach_run`` was given ``state`` for.
@@ -1274,11 +1288,16 @@ class SpiralDBTables:
         if self._attached_run is state:
             self._attached_run = None
 
-    def _acquire_lock(self) -> None:
-        """Acquire the scope's write lock before a create or an append (once)."""
+    def _acquire_lock(self) -> bool:
+        """Acquire the scope's write lock before a create or an append (once).
+
+        Returns:
+            Whether this call acquired a shared ``WriteLock``: what the scope read
+            before then is forgotten, and the write must be judged again.
+        """
         state = self._run_state
         assert state is not None  # ``write`` runs in a scope
-        state.acquire_lock()
+        return state.acquire_lock()
 
     @contextmanager
     def _write_call(self, doing: str) -> Iterator[None]:
@@ -1514,7 +1533,11 @@ class SpiralDBTables:
             encoded = _encoded(_without_ids(records, held))
             if encoded.num_rows == 0:
                 return  # a write of no rows is never sent, and takes no lock
-            self._acquire_lock()
+            if self._acquire_lock():
+                # Judged before a shared lock was held: another process may have
+                # written these keys meanwhile. Judge again under the lock (ITL-2257).
+                self._write(table_name, path, context, records, on_append_error)
+                return
             self._forget_opened(table_name)
             self._append(opened.table, found, encoded, on_append_error)
 
@@ -1549,7 +1572,11 @@ class SpiralDBTables:
         encoded = _encoded(records)
         if encoded.num_rows == 0:
             return  # nothing to write, so nothing is created or locked
-        self._acquire_lock()
+        if self._acquire_lock():
+            # Judged before a shared lock was held: another process may have
+            # created or written the table meanwhile. Judge again (ITL-2257).
+            self._write(table_name, path, context, records, on_append_error)
+            return
         self._forget_opened(table_name)
         table, created = self._create_or_open(table_name)
         if created and seen == ("none", None) and seen_record is None:
@@ -1725,7 +1752,9 @@ def _holds_rows(
         metadata: Metadata of a database table using this format.
     """
     if metadata.get(_HOLDS_ROWS) == b"1":
-        return True
+        # Metadata is shared across versions. A first append can set this
+        # marker after the reader opened the empty, key-only snapshot.
+        return table.version_id != "0"
     with service_call("read a key of a database table"):
         keys = table.scan(columns, limit=1).to_table()
     return keys.num_rows > 0

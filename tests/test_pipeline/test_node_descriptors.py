@@ -136,6 +136,7 @@ class TestFunctionNodeFromDescriptor:
             "pipeline_hash": node.pipeline_hash().to_string(),
             "data_context_key": node.data_context_key,
             "table_scope": node._table_scope,
+            "ephemeral": False,
             "output_schema": {
                 "tag": {k: str(v) for k, v in tag_schema.items()},
                 "data": {k: str(v) for k, v in data_schema.items()},

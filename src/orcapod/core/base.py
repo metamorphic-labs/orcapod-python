@@ -11,6 +11,7 @@ from typing import Any, ClassVar
 import orcapod.contexts as contexts
 from orcapod.config import DEFAULT_CONFIG, OrcapodConfig
 from orcapod.types import ContentHash
+from orcapod.utils.marked_job_guard import JobMarkCheck
 
 logger = logging.getLogger(__name__)
 
@@ -67,7 +68,7 @@ def isolating_identity_hashes() -> bool:
 # Base classes for Orcapod core components, providing common functionality.
 
 
-class LabelableMixin:
+class LabelableMixin(JobMarkCheck):
     """
     Mixin class for objects that can have a label. Provides a mechanism to compute a label based on the object's content.
     By default, explicitly set label will always take precedence over computed label and inferred label.
@@ -108,6 +109,7 @@ class LabelableMixin:
         Args:
             label (str | None): The label to set for this object.
         """
+        self._refuse_if_job_marked("change a node of")
         self._label = label
 
     def computed_label(self) -> str | None:
@@ -118,7 +120,7 @@ class LabelableMixin:
         return None
 
 
-class DataContextMixin:
+class DataContextMixin(JobMarkCheck):
     """
     Mixin to associate data context and an Orcapod config with an object. Deriving class allows data context and Orcapod config to be
     explicitly specified and if not provided, use the default data context and Orcapod config.
@@ -147,6 +149,7 @@ class DataContextMixin:
     # TODO: re-evaluate whether changing data context should be allowed
     @data_context.setter
     def data_context(self, context: str | contexts.DataContext | None) -> None:
+        self._refuse_if_job_marked("change a node of")
         self._data_context = contexts.resolve_context(context)
 
     @property

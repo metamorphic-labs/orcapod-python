@@ -65,12 +65,6 @@ This is a greenfield project pre-v0.1.0. Do **not** add backward-compatibility s
 re-exports, aliases, or deprecation wrappers when making design or implementation changes.
 Just change the code and update all references directly.
 
-`as_source()` is a deliberate deprecated alias of `stored_source()` (function and operator
-job nodes, one definition in `core/nodes/stored_source_alias.py`, and the
-`StoredFunctionResult` entry of `discover_function_results`), kept for existing users (developer, December 10, 2026, ITL-2219): it issues a `FutureWarning` and
-returns the same result. Do not remove it without the developer's decision; removal is
-ITL-2220.
-
 The keyed backend is `SpiralDBKeyedConnector` (`databases/spiraldb_keyed/`). A saved
 job uses `connector_type: spiraldb_keyed`. Loading the retired `spiraldb` connector
 type raises an error naming `spiraldb_keyed`. The source kind stays `spiraldb_table`.
@@ -618,7 +612,8 @@ Orcapod pins the hashes it stores or embeds in names in the golden folder of the
   "make polling source provisional"; ITL-1331: "Let's also make DerivedSource as
   provisional?", both forms): `orcapod.sources.PROVISIONAL_SOURCES`
   (`core/sources/provisional.py`) is the one list (today `PollingSource`, its identity
-  decided by ITL-1316, and `DerivedSource`, plain and `tags_as_data`, by ITL-1317), each
+  decided by ITL-1316, `DerivedSource`, plain and `tags_as_data`, by ITL-1317, and
+  `Constant`, by ITL-2213), each
   listed class sets `PROVISIONAL = True` (declared on `RootSource`, which warns when one is
   constructed, also through `node.stored_source()`, `from_config` and a loaded job), and building
   one issues `ProvisionalHashWarning` once per source kind per process. Everything downstream
@@ -694,19 +689,28 @@ algorithm produced it.**
   identity, system-tag column names in an entry-id table) is still a name.
 - Source ids: every source id is `<kind>_v<N>:<name>` (ITL-1425). A default name built from
   a hash is `<label>:<hex>` (via `to_string()`, never a label literal; built by
-  `hash_source_name`). A job-backed derived source prefixes the labelled node hash with the
-  job path, giving `derived_v1:<job path>:<label>:<hex>` (`derived_source_name`, ITL-1564).
+  `hash_source_name`). A job-backed derived source prefixes the labelled node content hash
+  and the labelled writer hash of its rows with the job path, giving
+  `derived_v1:<job path>:<label>:<hex>:<label>:<hex>` (`derived_source_name`, ITL-1564,
+  ITL-2237).
   A value folded by an operation is
   `<operation label>:<hex>` (`batch_v1:` / `group_v1:`, for the folded source id and record id
   alike).
-- Record ids (developer, November 16, 2026, ITL-1154): the record-id system tag holds the row
-  identifier itself, as text (`large_string`): `row_<n>`, or the canonical JSON of the key
-  columns in key order (`{"unit":"u1","time":1700000000}`). Build these identifiers only in
-  `stream_builder`. `key_row_identifier` defines the canonical key text row by row.
-  `row_identifiers` writes the same text for whole columns, and a property test in CI checks
-  that the two agree byte for byte over generated keys. Never format a record id by hand
-  or build it with `uuid5`. It is not a hash, holds no source id and carries no label.
-  Derived sources also use the labelled lineage fold (ITL-1564).
+- Record ids (developer, November 16, 2026, ITL-1154; reworded December 10, 2026,
+  ITL-2213): a record id is an opaque identifier string for the record (the record-id
+  system tag, `large_string`), never treated as a hash of anything, whatever it is derived
+  from: a position (`row_<n>`), key text (the canonical JSON of the key columns in key
+  order, `{"unit":"u1","time":1700000000}`), a hash, or a lineage fold. Some record ids
+  carry information that is easy to extract (a position, key values); never rely on it.
+  Build these identifiers only in `stream_builder`. `key_row_identifier` defines the
+  canonical key text row by row. `row_identifiers` writes the same text for whole columns,
+  and a property test in CI checks that the two agree byte for byte over generated keys.
+  Never format a record id by hand or build it with `uuid5`. A record id holds no source
+  id. Derived sources derive theirs from the labelled lineage fold (ITL-1564). The
+  provisional `Constant` (always named, `constant_v1:<name>`) derives the record id of its
+  one row from the labelled `arrow_v1` hash text of its values
+  (`stream_builder.value_row_identifiers`), still an opaque identifier, with the marker
+  `("record_id_policy", "row_values")` in its content hash (ITL-2213).
   A source-info token is `<source id>::<record id>::<column>`.
 - A hash stored as a value in its own column or field carries its label: `to_string()` as
   text, `to_prefixed_digest()` in a binary column.
@@ -988,8 +992,9 @@ tokens, ITL-1425), and with the sorted mapping the source id is the source's ide
 origin enters only through the schema). The
 config type key stays `derived`. `DerivedSource` without `tags_as_data` (a job node's stored records)
 uses the root source identity: full source id, Arrow schema identity and an empty key
-tuple. The default source id carries the job path and the node's labelled content hash
-(ITL-1564). A given source name also enters the content hash. Both forms put the
+tuple. The default source id carries the job path, the node's labelled content hash and
+the labelled writer hash of its rows (ITL-1564, ITL-2237). A given source name also
+enters the content hash. Both forms put the
 record-id policy into the content hash when it is not key columns: the marker
 `("record_id_policy", "lineage_fold")` for the default fold, `"position"` for explicit
 `record_id_columns=()`, so a cache kept under the hash never mixes two policies' rows.
@@ -1101,10 +1106,10 @@ current data context are the current entries.
 
 | Table | Layout (last path component) | Constant |
 |---|---|---|
-| Function pipeline | `pdb_v2` | `PIPELINE_DB_SCHEMA_VERSION` |
+| Function pipeline | `pdb_v3` | `PIPELINE_DB_SCHEMA_VERSION` |
 | Function result | `rdb_v1` (after the type's revision, `rev1`) | `RESULT_DB_SCHEMA_VERSION` |
 | Side-effect log | `tdb_v2` | `TRACKING_DB_SCHEMA_VERSION` |
-| Operator cache | `odb_v3` | `OPERATOR_DB_SCHEMA_VERSION` |
+| Operator cache | `odb_v4` | `OPERATOR_DB_SCHEMA_VERSION` |
 | Cached source | `sdb_v2` | `SOURCE_DB_SCHEMA_VERSION` |
 
 The `tdb` layout and the `SideEffectPod` identity are outside the 0.4.0 freeze while the
@@ -1116,11 +1121,22 @@ are also provisional and will be designed alongside the side-effect log (ITL-947
   layouts moved to `v2` before that release, with the three row ids (developer, November 25,
   2026, ITL-1471; below, "Row ids"). Before the first release, changes to stored
   columns may keep the layout marker (decision D33, November 29, 2026). Function pipeline
-  tables keep `pdb_v2` when their input-token columns become `_input_source_<column>`
+  tables kept `pdb_v2` when their input-token columns became `_input_source_<column>`
   (ITL-1524). Once released, a change to the common bookkeeping columns moves the
   layout version, so the table gets a new path.
   ITL-1396 adds `__recorded_at` to the unreleased `sdb_v2` at the same path. An earlier
   prerelease `sdb_v2` table without the column must be rebuilt.
+  Every pipeline-table and operator-cache row stores `__node_hash`, the labelled node hash
+  of the node that wrote it (`to_prefixed_digest()`, `large_binary`; developer, December 11,
+  2026, ITL-2237), and the layouts moved to `pdb_v3` and `odb_v4`. A stored view (stored
+  source, load-only run, read-only load, discovery, provenance) keeps the rows that hold
+  both its content hash and its node hash in either table scope. Custom operators
+  are not supported for now (ITL-2269). A saved job records each function and
+  operator node's node hash (`run.node_hashes`), and a stored-binding locator
+  records the writer's node hash. Reopened nodes read a saved run by its saved
+  hash. A new run writes and reads under the node hash of its current wiring. The
+  result tables (`rdb_v1`) did not move: a run over a new `pdb_v3` table rebuilds its rows
+  from stored results with no function call. No migration of older tables.
 - A plain function's result table is at
   `<function>/<output schema hash>/v<function major>/python.function.v1/rev1/rdb_v1`, three
   components with three owners (`docs/reference/data-function-types.md`):
@@ -1137,7 +1153,7 @@ are also provisional and will be designed alongside the side-effect log (ITL-947
     correct result for the same input? No: a new major. Yes: a new revision (the type's
     columns) or a new `rdb` version (the common columns). Components are delimited, never
     parsed out of one string; the major is not repeated.
-  - Pipeline tables carry no revision (`.../python.function.v1/schema:<pipeline hash>/pdb_v2`).
+  - Pipeline tables carry no revision (`.../python.function.v1/schema:<pipeline hash>/pdb_v3`).
     A saved job names the type and major only (`data_function_type_id`); the revision comes
     from the installed library's declaration (`declaration_for(type id)`).
 - Context-taking result tables start with `side_effect_function`. They group the
@@ -1207,7 +1223,7 @@ are defined in one module, `core/row_ids.py`; never build one of these preimages
 |---|---|---|
 | entry id | user tags, system tags, the labelled input data hash | `__pipeline_entry_id` |
 | instance id | the entry id (labelled), the input's source-info tokens in name order | `__pipeline_instance_id` |
-| record id | the node's content hash (labelled), the instance id (labelled), the result id (`__data_id`) | `__pipeline_record_id` |
+| record id | the node's content hash (labelled), the node hash (labelled; ITL-2237), the instance id (labelled), the result id (`__data_id`) | `__pipeline_record_id` |
 
 - A function node identifies a row by its **instance id** (tokens included): it is the plain
   lookup column of the pipeline table and the key of the node's in-memory cache. A new instance
@@ -1219,14 +1235,19 @@ are defined in one module, `core/row_ids.py`; never build one of these preimages
   apart by `__node_content_hash`, and two of them can record one instance with one cached
   result, each under its own record id. Never take the node's content hash out of the record
   id: the second node's row would be dropped as a duplicate. The row stores
-  `__node_content_hash`, so it gives its record id again from its own columns. A write skips only a row this node already stored under that record id; a
+  `__node_content_hash`, so it gives its record id again from its own columns. The row also
+  stores `__node_hash` (ITL-2237, developer decision): it enters the record id (two jobs
+  that bind the same sources under other slot names have one content hash and two node
+  hashes, and each keeps its row) and the operator cache's row key, never the entry or
+  instance id, and it selects a stored view with `__node_content_hash`. A write skips only a row this node already stored under that record id; a
   recompute has a new result id, so it writes a new row. There is no recomputation index:
   among the rows of one instance, `__recorded_at` says which is the latest.
 - Only side effects and functions that take the invocation context are keyed by the **entry
   id**: the side-effect log's row key and its `entry_id` column, and
   `InvocationContext._entry_id_hash_ch` (`invocation_hash` is `pipeline_hash :: entry id`). A
   token never reaches that key, so a token-only change upstream delivers nothing again.
-- The operator cache keeps its whole-row key (`_record_hash`) and stores, outside that key,
+- The operator cache keeps its whole-row key (`_record_hash`, which covers
+  `__node_content_hash` and `__node_hash`: ITL-2237) and stores, outside that key,
   the row's entry id (`__pipeline_entry_id`) and its insertion time (`__recorded_at`); a row
   passed again is skipped and keeps its first time. Every read of the cache drops both
   (`_STORED_ONLY_COLUMNS`).
@@ -1662,7 +1683,7 @@ data. The rules:
   The top-level flag comes from `arrow_utils.source_info_field` and is independent
   of the token values and of any list item fields. CachedSource writes these fields
   and their record hashes under `sdb_v2`. The operator cache stores and hashes the
-  output stream's declared fields under `odb_v3` (ITL-1562).
+  output stream's declared fields under `odb_v4` (ITL-1562, ITL-2237).
   A cached-source table (`sdb_v2`) also stores `__recorded_at`
   (`cached_source.SOURCE_RECORDED_AT_COL`, `timestamp[us, tz=UTC]`, non-nullable; the
   developer's "written-at" column, November 28, 2026, ITL-1396): when the cache wrote the
@@ -1984,6 +2005,11 @@ data. The rules:
   Arrow range, no conversion) and combines it with `where=`'s, applied by SpiralDB in the
   scan. `where()` is `_copy()` then `_apply_restriction()` in place on the copy, the future
   public `copy()` and `apply_restriction()`; other source kinds and `limit()` are ITL-1219.
+  `PollingSource.where(...)` (ITL-2254) takes the same conditions (`where_condition` in
+  `types/condition.py`, `check_restriction` against the declared schema, which it
+  requires) and matches every polled batch exactly in Orcapod (`filter_mask.filter_table`,
+  tuple memberships included) before its rows are committed; every polled key is still
+  recorded, so a repeated key is refused in a non-matching row too.
   A source states its restriction through two read-only members of `SourceProtocol`,
   `condition` (the empty `Condition` when it reads every row) and `row_limit` (`None`
   for none): `RootSource` answers the defaults, `SpiralDBTableSource` its own, and a

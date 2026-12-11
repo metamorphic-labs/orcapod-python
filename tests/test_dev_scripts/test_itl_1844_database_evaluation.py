@@ -123,10 +123,10 @@ def test_separate_results_are_compared_table_by_table(script: ModuleType) -> Non
     result table fails the scenario even when the table count matches."""
     one = pa.table({"v": pa.array([1], pa.int64())})
     other = pa.table({"v": pa.array([2], pa.int64())})
-    delta = _Listing({("j", "pdb_v2"): one})
+    delta = _Listing({("j", "pdb_v3"): one})
     results = _Listing({("f", "rdb_v1"): one})
-    right = _Listing({("j", "pdb_v2"): one, ("j", "results", "f", "rdb_v1"): one})
-    wrong = _Listing({("j", "pdb_v2"): one, ("j", "results", "f", "rdb_v1"): other})
+    right = _Listing({("j", "pdb_v3"): one, ("j", "results", "f", "rdb_v1"): one})
+    wrong = _Listing({("j", "pdb_v3"): one, ("j", "results", "f", "rdb_v1"): other})
     expected = script.separate_results_expected("j", delta, results)
     assert script.compare_paths(right, expected, ("j",))["ok"]
     assert not script.compare_paths(wrong, expected, ("j",))["ok"]

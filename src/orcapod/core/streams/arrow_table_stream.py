@@ -56,7 +56,7 @@ class WholeRead:
         read: Callable[[], ArrowTableStream],
         narrow: ArrowTableStream | None,
         keys: tuple[tuple[str, ...], tuple[str, ...]],
-        num_rows: int,
+        num_rows: int | None,
     ) -> None:
         """Hold the narrowed read and the way to the whole one.
 
@@ -68,15 +68,16 @@ class WholeRead:
                 selection on the output then reads the whole output.
             keys: The tag and data keys of the whole output.
             num_rows: The whole output's row count: the narrowed read's, which holds
-                the same rows.
+                the same rows; ``None`` when no read gave it (a key-restricted read
+                holds fewer rows, ITL-2256): a head then shows no total.
         """
         self._read = read
         self._narrow = narrow
         self._keys = keys
         self._whole: ArrowTableStream | None = None
         self._lock = threading.Lock()
-        self.num_rows: int = num_rows
-        """The whole output's row count: the narrowed read's, which holds the same rows."""
+        self.num_rows: int | None = num_rows
+        """The whole output's row count, or ``None`` when no read gave it."""
 
     @property
     def keys(self) -> tuple[tuple[str, ...], tuple[str, ...]]:

@@ -571,11 +571,9 @@ class TestConfigTypes:
         assert cfg.channel_buffer_size == 128
         assert cfg.default_max_concurrency == 4
 
-    def test_node_config_defaults(self):
-        from orcapod.types import NodeConfig, PodConfig
+    def test_pod_config_defaults(self):
+        from orcapod.types import PodConfig
 
-        cfg = NodeConfig()
-        assert cfg.is_result_ephemeral is None
         pod_cfg = PodConfig()
         assert pod_cfg.max_concurrency == "inherit"
 

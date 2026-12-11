@@ -10,11 +10,15 @@ implementation only supplies ``identity``, ``to_config``, ``from_config``,
 from __future__ import annotations
 
 import asyncio
+import copy
 import dataclasses
 import functools
 import logging
 import threading
-from collections.abc import Collection
+import time
+from collections.abc import Awaitable, Callable, Collection, Mapping
+from concurrent.futures import Future
+from enum import Enum, auto
 from math import floor
 from typing import TYPE_CHECKING, Any, ClassVar, Generic, TypeVar, cast
 
@@ -51,7 +55,21 @@ from orcapod.errors import (
     SchemaInconsistencyError,
 )
 from orcapod.logical_types.canonical_form import declaration_form_schema
-from orcapod.types import ColumnConfig, ContentHash, Cursor, PollingConfig, Schema
+from orcapod.core.operators.filter_mask import filter_table
+from orcapod.types import (
+    ColumnConfig,
+    ColumnRef,
+    Condition,
+    ContentHash,
+    Cursor,
+    PollingConfig,
+    Schema,
+)
+from orcapod.types.condition import (
+    check_float_equalities,
+    check_restriction,
+    where_condition,
+)
 from orcapod.utils import arrow_utils
 from orcapod.utils.arrow_utils import system_tag_column_names
 from orcapod.semantic_types.narrow_float_keys import (
@@ -75,6 +93,61 @@ if TYPE_CHECKING:
 T = TypeVar("T")
 
 logger = logging.getLogger(__name__)
+
+
+class _SyncPollResult(Enum):
+    IDLE = auto()
+    RETRY = auto()
+    COMMITTED_ROWS = auto()
+
+
+@dataclasses.dataclass
+class _IdleShutdown:
+    """Coordinate readers across views of a backend with ``stop_when_idle``."""
+
+    lock: threading.Lock = dataclasses.field(default_factory=threading.Lock)
+    active_reads: int = 0
+    active_sync_reads: int = 0
+    sync_reads_done: Future[None] | None = None
+    close_requested: bool = False
+    idle_close_requested: bool = False
+    closing: bool = False
+
+    def begin_read(self, *, sync: bool) -> None:
+        """Register a reader before it can start backend I/O."""
+        with self.lock:
+            if self.closing:
+                raise RuntimeError(
+                    "Cannot read a PollingSource while shutdown is closing its backend."
+                )
+            if self.idle_close_requested and self.active_reads == 0:
+                raise RuntimeError(
+                    "PollingSource idle shutdown closed its backend. Use head() or rebuild."
+                )
+            self.active_reads += 1
+            if sync:
+                if self.active_sync_reads == 0:
+                    self.sync_reads_done = Future()
+                self.active_sync_reads += 1
+
+    def finish_read(self, *, sync: bool, stopped_at_idle: bool = False) -> bool:
+        """Release a reader and reserve any requested close for the last reader."""
+        with self.lock:
+            self.active_reads -= 1
+            if sync:
+                self.active_sync_reads -= 1
+                if self.active_sync_reads == 0 and self.sync_reads_done is not None:
+                    self.sync_reads_done.set_result(None)
+                    self.sync_reads_done = None
+            else:
+                self.close_requested = True
+                self.idle_close_requested |= stopped_at_idle
+            if self.active_reads == 0 and self.close_requested:
+                self.close_requested = False
+                self.closing = True
+                return True
+            return False
+
 
 # ---------------------------------------------------------------------------
 # Module-level sync executor (mirrors data_function.py pattern)
@@ -117,6 +190,34 @@ def _run_sync(async_fn, *args, **kwargs):
             .submit(lambda: asyncio.run(async_fn(*args, **kwargs)))
             .result()
         )
+
+
+async def _close_completely(close: Callable[[], Awaitable[None]]) -> None:
+    """Await ``close()`` to its end, even when the caller is cancelled meanwhile.
+
+    A cancellation that arrives while the backend closes does not interrupt the close
+    (its cleanup finishes); it is raised once the close has ended, also when the close
+    ended before the cancelled caller resumed, and also when the close then raised
+    (that exception is logged). Without a cancellation an exception the close raises
+    propagates.
+
+    Args:
+        close: The backend's ``close`` method.
+    """
+    task = asyncio.ensure_future(close())
+    interrupted = False
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            interrupted = True
+        except Exception:  # noqa: BLE001 - the task holds it; raised or logged below
+            break
+    if interrupted:
+        if not task.cancelled() and task.exception() is not None:
+            logger.error("PollingSource: impl.close() raised: %s", task.exception())
+        raise asyncio.CancelledError
+    task.result()
 
 
 def _assert_schema_match(
@@ -191,7 +292,11 @@ class PollingSource(RootSource, Generic[T]):
     consumed while the previous poll iteration was still executing — i.e. the
     loop fell behind its scheduled tick), retries up to 3 consecutive
     ``poll()``/``fetch()`` errors with 1-second exponential backoff, and
-    resets error and overrun counters on every clean tick.
+    resets error and overrun counters on every clean tick. An async run over
+    such a source ends only when ``duration`` elapses, a limit is reached or the
+    run is cancelled; for a backend that runs out of rows, set
+    ``PollingConfig(stop_when_idle=True)`` to end at the first poll that finds
+    nothing new (ITL-2253).
 
     Schema declaration:
         ``impl.schema()`` can declare the unified column schema as a Python
@@ -334,7 +439,11 @@ class PollingSource(RootSource, Generic[T]):
         # alone, so a key polled again is refused (ITL-1154).
         self._committed_record_ids: set[str] = set()
         self._state_lock: threading.Lock = threading.Lock()
+        self._idle_shutdown = _IdleShutdown()
         self._canonical_arrow_schema: pa.Schema | None = None
+        # The restriction (``where``, ITL-2254): applied to every polled batch before
+        # its rows are committed. Part of no identity.
+        self._condition: Condition = Condition()
         # The default name is the semantic hash of the impl's identity: a hash, never
         # the identity's repr, which is not stable (ITL-1154).
         if self._source_name is None:
@@ -508,6 +617,145 @@ class PollingSource(RootSource, Generic[T]):
         )
 
     # -------------------------------------------------------------------------
+    # Restriction (ITL-2254)
+    # -------------------------------------------------------------------------
+
+    def where(
+        self,
+        /,
+        *conditions: "Mapping[str, object] | Condition | ColumnRef | None",
+        **columns: object,
+    ) -> "PollingSource[T]":
+        """Return a new source over the same implementation that keeps only the
+        matching rows.
+
+        A restriction, not an operator, with the conditions and rules of
+        ``SpiralDBTableSource.where``: it chooses which polled rows flow and changes
+        nothing else. The new source has this source's content hash, pipeline hash,
+        source id, schema and system-tag columns, and every row it keeps is the row
+        this source holds, record id included; it adds no step to a pipeline. A
+        pipeline that must select rows as part of what it computes uses an operator
+        (``SemiJoin``, ``Filter``) instead.
+
+        Every batch ``fetch()`` returns is matched exactly, in Orcapod, before its
+        rows are committed, on the sync and the async path alike; the
+        implementation is not told the condition and still fetches every row. A
+        batch is checked as a whole first (declared types, keys polled once, also
+        keys of rows that do not match), so a restricted source refuses exactly the
+        batches the unrestricted one refuses. The modified time moves only when a
+        batch holds a matching row.
+
+        All conditions must hold. A column can be equal to a value (a keyword, a
+        mapping, ``col(c) == v``), a member of a nonempty set
+        (``col(c).is_in(values)``; a list, tuple, set or frozenset in a mapping or
+        keyword means the same), or in a range of an integer, timestamp or date
+        column (``col("t") >= start``, ``col("t") < stop``, ``col("t").between(a,
+        b)``). Several columns can be restricted together to a set of tuples,
+        ``cols("a", "b").is_in({(1, "x"), (2, "y")})``: only rows whose ``(a, b)`` is
+        one of the tuples are kept, never the cross product that two single-column
+        memberships admit. A null meets no condition. Values are checked exactly
+        against the declared column types and never converted; equality to ``-0.0``,
+        a NaN or a float the column cannot hold exactly, float ranges, and every
+        other form (``!=``, ``is_null()``, two columns, ``|``, negation) are refused,
+        as by ``SpiralDBTableSource.where``. A float value equals ``-0.0`` as well as
+        ``0.0``, as ``Filter`` compares floats. A column restricted to two different
+        values is refused.
+
+        The condition is checked against the declared schema, so the implementation
+        must declare one (``impl.schema()``). Rows already polled are carried over,
+        restricted; the copy polls from this source's cursor with the same
+        implementation. Calling ``where()`` again adds conditions
+        (``Condition.combined``). Each call makes a new source object: call it once
+        and reuse the result where the same restriction feeds several parts of a
+        pipeline.
+
+        Args:
+            *conditions: Mappings of column name to value, and conditions (built with
+                ``col``, ``cols`` or ``Condition.of``). Positional only, so every
+                column name can also be given as a keyword.
+            **columns: Column name to value, added to ``conditions``.
+
+        Returns:
+            The restricted source; its modified time is the moment it was made.
+
+        Raises:
+            ValueError: If no condition is given, the source declares no schema, a
+                column is not declared, a value is ``None``, or a column must equal
+                two different values.
+            TypeError: If a value has the wrong Python type or cannot be held exactly
+                by its column's Arrow type, or the condition takes an unsupported form.
+        """
+        try:
+            check_float_equalities(conditions, columns)
+        except TypeError as exc:
+            raise TypeError(f"PollingSource {self.source_id!r}: {exc}") from exc
+        condition = where_condition(*conditions, **columns)
+        if condition.is_empty:
+            raise ValueError(
+                f"PollingSource {self.source_id!r}: where() needs at least one condition"
+            )
+        restricted = self._copy()
+        restricted._apply_restriction(condition)
+        return restricted
+
+    def _copy(self) -> "PollingSource[T]":
+        """Return a new source over the same implementation, at this source's state.
+
+        Shared, because immutable or meant to be shared: the implementation, the
+        polling config, idle shutdown coordination, the declared schemas, the data
+        context and the condition.
+        Copied: the cursor, the polled batches and the record ids committed, so the
+        copy holds the rows this source holds and polls on from its cursor. Reset:
+        the state lock and the hash caches (recomputed, equal, on first use).
+        """
+        with self._state_lock:
+            duplicate = copy.copy(self)
+            duplicate._batches = list(self._batches)
+            duplicate._committed_record_ids = set(self._committed_record_ids)
+        duplicate._state_lock = threading.Lock()
+        duplicate._content_hash_cache = {}
+        duplicate._pipeline_hash_cache = {}
+        return duplicate
+
+    def _apply_restriction(self, condition: Condition) -> None:
+        """Add ``condition`` to the condition this source keeps rows under, in place.
+
+        Checked against the declared schema (``check_restriction``, the rule of
+        every source's restriction), then combined with the one in force
+        (``Condition.combined``) and checked again. The batches already polled are
+        restricted to the matching rows, and the modified time moves: other rows flow
+        from now on. The identity is unchanged.
+
+        Raises:
+            ValueError: If the source declares no schema, a column is not declared,
+                or a column must equal two different values.
+            TypeError: If the condition is not a restriction or a value does not fit
+                its column.
+        """
+        if self._declared_arrow is None:
+            raise ValueError(
+                f"PollingSource {self.source_id!r}: where() checks its condition "
+                "against the declared columns; declare them in impl.schema()"
+            )
+        try:
+            check_restriction(condition, self._declared_arrow)
+            combined = self._condition.combined(condition)
+            check_restriction(combined, self._declared_arrow)
+        except (ValueError, TypeError) as exc:
+            raise type(exc)(f"PollingSource {self.source_id!r}: {exc}") from exc
+        self._condition = combined
+        with self._state_lock:
+            self._batches = [self._matching_rows(batch) for batch in self._batches]
+        self._update_modified_time()
+
+    @property
+    @override
+    def condition(self) -> Condition:
+        """The row conditions this source keeps polled rows under (``where``): the
+        empty ``Condition`` when it keeps every row. Part of no identity."""
+        return self._condition
+
+    # -------------------------------------------------------------------------
     # Sync stream delegation
     # -------------------------------------------------------------------------
 
@@ -620,19 +868,8 @@ class PollingSource(RootSource, Generic[T]):
         """
         batches = list(self._batches)  # snapshot, as in ``_get_combined_stream``
         if not batches:
-            if self._declared_arrow is None:
-                return None
-            declared = self._declared_arrow
-            built = SourceStreamBuilder(self.data_context).build(
-                declared.empty_table(),
-                tag_columns=self._tag_columns,
-                data_tags=self._data_tags,
-                source_name=self._source_name,
-                kind_part=self.kind_part(),
-                record_id_columns=self._record_id_columns,
-                input_schema=declared,
-            )
-            return typed_zero_row_table(built.stream)
+            declared = self._declared_zero_row_stream()
+            return None if declared is None else typed_zero_row_table(declared)
         # Each batch with no rows, combined as the batches themselves are (the same
         # schema check and promotion), so the cost does not grow with the rows polled.
         result: ArrowTableStream | None = None
@@ -647,6 +884,25 @@ class PollingSource(RootSource, Generic[T]):
             )
             result = zero_rows if result is None else self._combine(result, zero_rows)
         return typed_zero_row_table(result)
+
+    def _declared_zero_row_stream(self) -> ArrowTableStream | None:
+        """The stream of zero rows a poll would give, from the declared Arrow schema.
+
+        ``None`` when the source declared no schema. Reads and polls nothing.
+        """
+        declared = self._declared_arrow
+        if declared is None:
+            return None
+        built = SourceStreamBuilder(self.data_context).build(
+            declared.empty_table(),
+            tag_columns=self._tag_columns,
+            data_tags=self._data_tags,
+            source_name=self._source_name,
+            kind_part=self.kind_part(),
+            record_id_columns=self._record_id_columns,
+            input_schema=declared,
+        )
+        return built.stream
 
     def _schema_requires_io(self, config: ColumnConfig) -> bool:
         """Whether reading the schema with ``config`` would poll.
@@ -752,6 +1008,12 @@ class PollingSource(RootSource, Generic[T]):
     # Serialization
     # -------------------------------------------------------------------------
 
+    @staticmethod
+    @override
+    def strip_run_restrictions(config: dict[str, object]) -> dict[str, object]:
+        """Omit ``where`` as in the config of an unrestricted polling source."""
+        return {key: value for key, value in config.items() if key != "where"}
+
     def to_config(self, db_registry: Any = None) -> dict[str, Any]:
         """Serialize this source to a JSON-compatible config dict.
 
@@ -779,6 +1041,11 @@ class PollingSource(RootSource, Generic[T]):
             "record_id_columns": list(self._record_id_columns),
             "polling_config": dataclasses.asdict(self._polling_config),
             **self._source_id_config(),
+            **(
+                {}
+                if self._condition.is_empty
+                else {"where": self._condition.to_config()}
+            ),
             "impl_config": self._impl.to_config(),
         }
 
@@ -801,7 +1068,9 @@ class PollingSource(RootSource, Generic[T]):
 
         Raises:
             KeyError: If ``config`` is missing a required key.
-            ValueError: If the config does not state ``tag_only_columns``.
+            ValueError: If the config does not state ``tag_only_columns``, or
+                holds a ``where`` that is not a saved condition of at least one
+                column.
             ImportError: If the impl module cannot be imported.
             AttributeError: If the impl class does not exist in the module.
             TypeError: If the impl class cannot be instantiated.
@@ -822,34 +1091,79 @@ class PollingSource(RootSource, Generic[T]):
             impl = impl_class.from_config(impl_config)
 
         polling_config = PollingConfig(**config.get("polling_config", {}))
-        return cls._from_saved_name(
-            config,
-            lambda name: cls(
+        condition = _saved_condition(config)
+
+        def build(name: str | None) -> PollingSource[Any]:
+            source = cls(
                 impl=impl,
                 tag_columns=config["tag_columns"],
                 polling_config=polling_config,
                 source_id=name,
                 record_id_columns=config.get("record_id_columns"),
                 tag_only_columns=saved_tag_only_columns(config),
-            ),
-        )
+            )
+            if condition is not None:
+                source._apply_restriction(condition)
+            return source
+
+        return cls._from_saved_name(config, build)
 
     # -------------------------------------------------------------------------
     # Internal sync helpers
     # -------------------------------------------------------------------------
 
     def _sync_poll_and_commit(self) -> bool:
-        """Poll for new data and commit a new batch under the optimistic lock.
+        """Poll once, or with ``stop_when_idle`` until a poll finds nothing new.
 
-        Returns whether this call committed a batch with at least one row, which moves
-        the source's modified time (``_mark_new_rows``).
+        Without ``stop_when_idle`` one poll (``_sync_poll_once``). With it the poll and
+        fetch repeat until a poll finds no new rows, as the async loop does, so a sync
+        read takes in the rows an async run gives (ITL-2253); ``duration`` (when
+        positive) caps the repetition in wall-clock seconds, counted from before the
+        first poll, as it caps the async loop: no poll starts after it elapses, but a
+        poll or fetch already started is not interrupted.
+
+        Returns:
+            Whether a batch with at least one row was committed.
+        """
+        if not self._polling_config.stop_when_idle:
+            return self._sync_poll_once() is _SyncPollResult.COMMITTED_ROWS
+
+        shutdown = self._idle_shutdown
+        shutdown.begin_read(sync=True)
+        try:
+            return self._sync_poll_until_idle()
+        finally:
+            if shutdown.finish_read(sync=True):
+                _run_sync(self._close_backend)
+
+    def _sync_poll_until_idle(self) -> bool:
+        """Drain backend batches within the duration of one sync read."""
+        started = time.monotonic()
+        cfg = self._polling_config
+        any_found = False
+        while True:
+            result = self._sync_poll_once()
+            if result is _SyncPollResult.IDLE:
+                break
+            any_found |= result is _SyncPollResult.COMMITTED_ROWS
+            if cfg.duration > 0 and time.monotonic() - started >= cfg.duration:
+                logger.info(
+                    "PollingSource %r: duration limit (%.1fs) reached in a sync read.",
+                    self.source_id,
+                    cfg.duration,
+                )
+                break
+        return any_found
+
+    def _sync_poll_once(self) -> _SyncPollResult:
+        """Poll for new data and commit a new batch under the optimistic lock.
 
         Implements the check-snapshot → I/O → check-and-commit protocol:
         reads the cursor snapshot under a brief lock, performs poll and fetch
         with no lock held, then commits only if the cursor has not changed.
         If another caller advanced the cursor in between (winning the commit
-        race), this call discards its fetched data — the batch is already in
-        ``_batches`` and will be visible on the next read.
+        race), this call discards its fetched data and reports that the drain should
+        retry. A nonempty batch wholly excluded by ``where`` also warrants another poll.
 
         Safe to call concurrently with ``async_iter_data``.
         """
@@ -862,54 +1176,52 @@ class PollingSource(RootSource, Generic[T]):
             logger.debug(
                 "PollingSource %r: first sync access — fetching", self.source_id
             )
-            new_cursor, data = _run_sync(self._impl.fetch, cursor=None)
-            new_stream = self._try_build_stream(data)
-            if new_stream is not None:
-                if self._tag_schema is not None or self._data_schema is not None:
-                    self._validate_against_declared_schemas(new_stream)
-            committed = False
-            with self._state_lock:
-                if self._cursor is None:
-                    if new_stream is not None:
-                        self._commit_batch(new_stream)
-                    self._cursor = new_cursor
-                    committed = True
-            return committed and self._mark_new_rows(new_stream)
         else:
-            has_new = _run_sync(self._impl.poll, cursor=cursor_snapshot)
-            if has_new:
+            if not _run_sync(self._impl.poll, cursor=cursor_snapshot):
                 logger.debug(
-                    "PollingSource %r: sync poll found new data — fetching",
-                    self.source_id,
+                    "PollingSource %r: sync poll — cache still valid", self.source_id
                 )
-                new_cursor, data = _run_sync(self._impl.fetch, cursor=cursor_snapshot)
-                new_stream = self._try_build_stream(data)
-                if new_stream is not None:
-                    if self._tag_schema is not None or self._data_schema is not None:
-                        self._validate_against_declared_schemas(new_stream)
-                    if self._batches:
-                        self._validate_combining_schemas(self._batches[0], new_stream)
-                committed = False
-                with self._state_lock:
-                    if self._cursor == cursor_snapshot:
-                        if new_stream is not None:
-                            self._commit_batch(new_stream)
-                        self._cursor = new_cursor
-                        committed = True
-                return committed and self._mark_new_rows(new_stream)
+                return _SyncPollResult.IDLE
             logger.debug(
-                "PollingSource %r: sync poll — cache still valid", self.source_id
+                "PollingSource %r: sync poll found new data — fetching", self.source_id
             )
-            return False
 
-    def _commit_batch(self, new_stream: ArrowTableStream) -> None:
+        new_cursor, data = _run_sync(self._impl.fetch, cursor=cursor_snapshot)
+        new_stream = self._try_build_stream(data)
+        if new_stream is not None:
+            if self._tag_schema is not None or self._data_schema is not None:
+                self._validate_against_declared_schemas(new_stream)
+            if cursor_snapshot is not None and self._batches:
+                self._validate_combining_schemas(self._batches[0], new_stream)
+
+        kept: ArrowTableStream | None = None
+        with self._state_lock:
+            if self._cursor != cursor_snapshot:
+                return _SyncPollResult.RETRY
+            if new_stream is not None:
+                kept = self._commit_batch(new_stream)
+            self._cursor = new_cursor
+
+        if self._mark_new_rows(kept):
+            return _SyncPollResult.COMMITTED_ROWS
+        if new_stream is not None and new_stream.as_table().num_rows > 0:
+            return _SyncPollResult.RETRY
+        return _SyncPollResult.IDLE
+
+    def _commit_batch(self, new_stream: ArrowTableStream) -> ArrowTableStream:
         """Append a polled batch, refusing a key that an earlier batch already holds.
 
         Called with ``_state_lock`` held. A polled row is identified by its key alone,
         so the same key polled twice would give two rows one record id (ITL-1154).
+        Under a restriction (``where``, ITL-2254) only the batch's matching rows are
+        appended, but every polled key is checked and recorded, matching or not: a
+        restricted source refuses exactly the batches the unrestricted one refuses.
 
         Args:
             new_stream: The batch to commit; its own keys are already unique.
+
+        Returns:
+            The rows appended: the batch, or its matching rows under a restriction.
 
         Raises:
             RowIdentifierError: If a row of the batch has the record id of a row
@@ -927,8 +1239,29 @@ class PollingSource(RootSource, Generic[T]):
                 "in all). A polled row is identified by its key alone, so a key is "
                 "polled once; give the update a new key or start a new source."
             )
+        kept = self._matching_rows(new_stream)
         self._committed_record_ids.update(record_ids)
-        self._batches.append(new_stream)
+        self._batches.append(kept)
+        return kept
+
+    def _matching_rows(self, stream: ArrowTableStream) -> ArrowTableStream:
+        """Return the rows of a polled batch that meet this source's condition.
+
+        Matched exactly, in Orcapod (``filter_mask``, the kernel of ``Filter``), on
+        the values as polled: nothing is converted, and every column, system tags and
+        source info included, is the batch's own, so a kept row is the row the
+        unrestricted source holds. Without a condition the batch is returned as it is.
+        """
+        if self._condition.is_empty:
+            return stream
+        table = stream.as_table(columns=_STREAM_COMBINE_COLUMNS)
+        return ArrowTableStream._from_derived_table(
+            table=validate_source_table(filter_table(table, self._condition)),
+            tag_columns=self._tag_columns,
+            data_tags=self._data_tags,
+            generated_record_id_column=stream.generated_record_id_column,
+            data_context=stream.data_context,
+        )
 
     def _get_combined_stream(self) -> ArrowTableStream:
         """Return all committed batches concatenated as a single stream.
@@ -940,9 +1273,17 @@ class PollingSource(RootSource, Generic[T]):
             A single ``ArrowTableStream`` containing all rows from all batches.
 
         Raises:
-            ValueError: If no data has been fetched yet (``_batches`` is empty).
+            ValueError: If no data has been fetched yet (``_batches`` is empty),
+                unless ``stop_when_idle`` is set and a schema is declared: then the
+                declared zero-row stream.
         """
         batches = list(self._batches)  # snapshot — safe, list is append-only
+        if not batches and self._polling_config.stop_when_idle:
+            # A finite backend with no rows gives zero typed rows, as the async loop
+            # ends with none (ITL-2253).
+            declared = self._declared_zero_row_stream()
+            if declared is not None:
+                return declared
         if not batches:
             raise ValueError(
                 "PollingSource: no data available yet — first fetch returned empty data."
@@ -958,6 +1299,9 @@ class PollingSource(RootSource, Generic[T]):
         Returns:
             ``ArrowTableStream`` if data has rows and columns, ``None`` otherwise.
         """
+        # Python values (a mapping of lists, a list of rows) declare no types: Polars
+        # infers them, and reads an empty list as a Null column.
+        python_values = isinstance(data, (Mapping, list, tuple))
         arrow_frame = read_arrow_frame_input(data)
         input_schema = None
         if arrow_frame is not None:
@@ -966,6 +1310,18 @@ class PollingSource(RootSource, Generic[T]):
         if len(df.columns) == 0:
             logger.debug(
                 "PollingSource %r: fetch returned data with no columns — skipping stream build",
+                self.source_id,
+            )
+            return None
+        if python_values and df.height == 0:
+            # Empty Python values (named empty lists) are no rows, as ``{}`` is: no
+            # stream is built, so the Null columns Polars inferred are never
+            # validated (ITL-2253). Their names are still checked. A typed empty
+            # frame is validated as before: its types are declared.
+            require_source_column_names(df.columns)
+            self._require_declared_columns(df.columns)
+            logger.debug(
+                "PollingSource %r: fetch returned no rows — skipping stream build",
                 self.source_id,
             )
             return None
@@ -1069,16 +1425,7 @@ class PollingSource(RootSource, Generic[T]):
         if self._declared_arrow is None:
             return
         given = arrow_table.schema
-        undeclared = [
-            name for name in given.names if name not in self._declared_arrow.names
-        ]
-        if undeclared:
-            raise SchemaInconsistencyError(
-                f"PollingSource {self.source_id!r}: the fetched columns {undeclared} "
-                f"are not in the declared schema {self._declared_arrow.names} (its "
-                "identity was fixed by the declared schema; declare them in "
-                "impl.schema(), or fetch only the declared columns)."
-            )
+        self._require_declared_columns(given.names)
         hasher = self.data_context.arrow_hasher
         for declared in self._declared_arrow:
             if declared.name not in given.names:
@@ -1094,6 +1441,20 @@ class PollingSource(RootSource, Generic[T]):
                 f"declares {declared.type} (its identity was fixed by the declared "
                 "schema; a Python type means one Arrow type, so declare impl.schema() "
                 "with a pa.Schema of the fetched types, or fetch the declared types)."
+            )
+
+    def _require_declared_columns(self, names: Collection[str]) -> None:
+        """Refuse column names outside the declared schema, even on empty fetches."""
+        if self._declared_arrow is None:
+            return
+        declared = self._declared_arrow.names
+        undeclared = [name for name in names if name not in declared]
+        if undeclared:
+            raise SchemaInconsistencyError(
+                f"PollingSource {self.source_id!r}: the fetched columns {undeclared} "
+                f"are not in the declared schema {declared} (its identity was fixed "
+                "by the declared schema; declare them in impl.schema(), or fetch "
+                "only the declared columns)."
             )
 
     def _validate_against_declared_schemas(self, stream: ArrowTableStream) -> None:
@@ -1211,7 +1572,8 @@ class PollingSource(RootSource, Generic[T]):
         """Poll once; take in what the poll finds and move the modified time if it has rows.
 
         The start-of-run check (ITL-1102): one poll, and a fetch when the poll reports
-        new data, as one synchronous read does (the first check fetches unconditionally).
+        new data, as one synchronous read does (the first check fetches unconditionally;
+        with ``stop_when_idle`` it repeats until a poll finds no new rows).
         A poll or fetch that raises propagates: the run warns and goes on with the rows
         already polled, and the cursor, rows and modified time stay as they were.
 
@@ -1223,6 +1585,17 @@ class PollingSource(RootSource, Generic[T]):
     # -------------------------------------------------------------------------
     # Async mode — full polling loop
     # -------------------------------------------------------------------------
+
+    async def _close_backend(self) -> None:
+        """Close the backend and release the shutdown reservation, if held."""
+        try:
+            logger.debug("PollingSource %r: calling impl.close()", self.source_id)
+            await self._impl.close()
+            logger.info("PollingSource %r: closed.", self.source_id)
+        finally:
+            if self._polling_config.stop_when_idle:
+                with self._idle_shutdown.lock:
+                    self._idle_shutdown.closing = False
 
     async def async_iter_data(self):
         """Async generator that continuously emits (tag, data) pairs.
@@ -1237,7 +1610,9 @@ class PollingSource(RootSource, Generic[T]):
         — prevents TOCTOU races without ever holding ``_state_lock`` across an
         ``await``.
 
-        ``impl.close()`` is always awaited before returning or raising.
+        With ``stop_when_idle``, the last reader closes the backend when an
+        async iterator has exited. An idle exit also drains rows committed by
+        any sync reads still in progress.
         """
         # local_batch_idx tracks the next _batches index to yield.
         # Starting at 0 means the first drain covers any pre-existing batches
@@ -1247,9 +1622,11 @@ class PollingSource(RootSource, Generic[T]):
         cfg = self._polling_config
         loop = asyncio.get_running_loop()
         start_time = loop.time()
+        deadline = start_time + cfg.duration if cfg.duration > 0 else float("inf")
         next_tick = start_time
         consecutive_misses = 0
         consecutive_errors = 0
+        stopped_at_idle = False
 
         logger.info(
             "PollingSource %r starting (interval=%.2fs, duration=%.1fs)",
@@ -1258,6 +1635,9 @@ class PollingSource(RootSource, Generic[T]):
             cfg.duration,
         )
 
+        shutdown = self._idle_shutdown
+        if cfg.stop_when_idle:
+            shutdown.begin_read(sync=False)
         try:
             while True:
                 # ── 1. Drain: yield any batches not yet emitted ──────────────
@@ -1269,11 +1649,21 @@ class PollingSource(RootSource, Generic[T]):
                     local_batch_idx += 1
 
                 # ── 2. Sleep to next scheduled tick ──────────────────────────
-                now = loop.time()
-                if next_tick > now:
-                    await asyncio.sleep(next_tick - now)
+                remaining_wait = min(next_tick, deadline) - loop.time()
+                if remaining_wait > 0:
+                    await asyncio.sleep(remaining_wait)
+                if loop.time() >= deadline:
+                    logger.info(
+                        "PollingSource %r: duration limit (%.1fs) reached. "
+                        "Terminating source.",
+                        self.source_id,
+                        cfg.duration,
+                    )
+                    break
 
                 # ── 3. Poll + fetch + commit (optimistic lock) ───────────────
+                found_rows = False
+                new_stream: ArrowTableStream | None = None
                 try:
                     # Brief lock: snapshot cursor only.
                     with self._state_lock:
@@ -1306,10 +1696,11 @@ class PollingSource(RootSource, Generic[T]):
 
                         # Brief lock: check cursor then commit atomically.
                         committed = False
+                        kept: ArrowTableStream | None = None
                         with self._state_lock:
                             if self._cursor == cursor_snapshot:
                                 if new_stream is not None:
-                                    self._commit_batch(new_stream)
+                                    kept = self._commit_batch(new_stream)
                                 self._cursor = new_cursor
                                 committed = True
                             # else: sync caller already advanced cursor —
@@ -1317,12 +1708,10 @@ class PollingSource(RootSource, Generic[T]):
                             # will yield it at the top of the next iteration.
 
                         if committed:
-                            _ = self._mark_new_rows(new_stream)
+                            _ = self._mark_new_rows(kept)
                             if logger.isEnabledFor(logging.DEBUG):
                                 emitted_count = (
-                                    new_stream.as_table().num_rows
-                                    if new_stream is not None
-                                    else 0
+                                    kept.as_table().num_rows if kept is not None else 0
                                 )
                                 logger.debug(
                                     "PollingSource %r: committed %d row(s)",
@@ -1336,6 +1725,9 @@ class PollingSource(RootSource, Generic[T]):
                         )
 
                     consecutive_errors = 0
+                    found_rows = (
+                        new_stream is not None and new_stream.as_table().num_rows > 0
+                    )
 
                 except asyncio.CancelledError:
                     raise
@@ -1371,8 +1763,21 @@ class PollingSource(RootSource, Generic[T]):
                             cfg.max_consecutive_errors,
                         )
                         break
-                    await asyncio.sleep(backoff)
+                    await asyncio.sleep(min(backoff, deadline - loop.time()))
                     continue  # retry — do not advance next_tick
+
+                # ── 3b. Idle check (``stop_when_idle``, ITL-2253) ────────────
+                # A poll that found nothing new ends a finite source; rows a
+                # concurrent sync caller committed are yielded by the final
+                # drain below.
+                if cfg.stop_when_idle and not found_rows:
+                    stopped_at_idle = True
+                    logger.info(
+                        "PollingSource %r: no new rows and stop_when_idle is set. "
+                        "Terminating source.",
+                        self.source_id,
+                    )
+                    break
 
                 # ── 4. Tick advancement (start-to-start) ─────────────────────
                 now = loop.time()
@@ -1398,19 +1803,9 @@ class PollingSource(RootSource, Generic[T]):
                     consecutive_misses = 0
                 next_tick += (intervals_consumed + 1) * cfg.interval
 
-                # ── 5. Duration check ─────────────────────────────────────────
-                if cfg.duration > 0 and (loop.time() - start_time) >= cfg.duration:
-                    logger.info(
-                        "PollingSource %r: duration limit (%.1fs) reached. "
-                        "Terminating source.",
-                        self.source_id,
-                        cfg.duration,
-                    )
-                    break
-
             # ── Final drain ───────────────────────────────────────────────────
             # Yield any batch committed in the last iteration before a
-            # duration/overrun/max-errors break.  CancelledError and fatal
+            # duration/overrun/max-errors/idle break.  CancelledError and fatal
             # raises skip this intentionally — their consumers will not read
             # further items.
             while local_batch_idx < len(self._batches):
@@ -1425,6 +1820,52 @@ class PollingSource(RootSource, Generic[T]):
             )
 
         finally:
-            logger.debug("PollingSource %r: calling impl.close()", self.source_id)
-            await self._impl.close()
-            logger.info("PollingSource %r: closed.", self.source_id)
+            if not cfg.stop_when_idle or shutdown.finish_read(
+                sync=False, stopped_at_idle=stopped_at_idle
+            ):
+                await _close_completely(self._close_backend)
+
+        if stopped_at_idle:
+            # Include batches committed by sync readers during idle shutdown.
+            with shutdown.lock:
+                sync_reads_done = shutdown.sync_reads_done
+            if sync_reads_done is not None:
+                await asyncio.shield(asyncio.wrap_future(sync_reads_done))
+            for batch_idx in range(local_batch_idx, len(self._batches)):
+                for item in self._batches[batch_idx].iter_data():
+                    yield item
+
+
+def _saved_condition(config: Mapping[str, Any]) -> Condition | None:
+    """Return the restriction a saved ``PollingSource`` config holds, if any.
+
+    An omitted ``where`` is no restriction. A present one must be what ``to_config``
+    writes: a mapping that decodes to a condition of at least one column. Anything
+    else is refused, never read as no restriction, so a malformed config cannot open
+    as a source that reads every row.
+
+    Args:
+        config: The saved source config.
+
+    Returns:
+        The saved condition, or ``None`` when the config holds no ``where``.
+
+    Raises:
+        ValueError: If ``where`` is present but is not a mapping, or decodes to a
+            condition without any column.
+    """
+    if "where" not in config:
+        return None
+    saved = config["where"]
+    if not isinstance(saved, Mapping):
+        raise ValueError(
+            "a saved PollingSource restriction ('where') must be a saved condition "
+            f"mapping; got {type(saved).__name__} {saved!r}"
+        )
+    condition = Condition.from_config(cast("Mapping[str, object]", saved))
+    if condition.is_empty:
+        raise ValueError(
+            "a saved PollingSource restriction ('where') must name at least one "
+            f"column; got {dict(saved)!r}"
+        )
+    return condition

@@ -3,7 +3,7 @@
 usage: uv run python docs/dev/scripts/itl_1298/measure_miss_rows.py
 
 Session 1: a job over an in-memory database with an ephemeral in-memory database, the
-nodes' results ephemeral (``NodeConfig(is_result_ephemeral=True)``): source (tags
+nodes' results ephemeral (``pod(..., ephemeral=True)``): source (tags
 ``i8: int8``, ``f32: float32``, ``s: large_string``, ``st: struct``, ``l: large_list``,
 ``p: Path``; data ``x``) -> ``inc`` (node ``one``) -> ``dbl`` (node ``two``). Session 2: a
 new job over the same database with a NEW, empty ephemeral database: every ephemeral
@@ -33,7 +33,6 @@ from orcapod.core.sources import ArrowTableSource
 from orcapod.databases import InMemoryArrowDatabase
 from orcapod.pipeline import SyncPipelineOrchestrator
 from orcapod.system_constants import constants
-from orcapod.types import NodeConfig
 
 CTX = get_default_context()
 
@@ -83,12 +82,12 @@ def build(
     """``only_one``: only node ``one``'s results are ephemeral; ``two``'s persist."""
     job = PipelineJob(name="itl1298", database=db)
     with job:
-        dbl.pod(inc.pod(source(with_struct), label="one"), label="two")
+        dbl.pod(
+            inc.pod(source(with_struct), label="one", ephemeral=True),
+            label="two",
+            ephemeral=not only_one,
+        )
     job.set_ephemeral_database(ephemeral)
-    if only_one:
-        job.nodes["one"].node_config = NodeConfig(is_result_ephemeral=True)  # pyright: ignore[reportAttributeAccessIssue]
-    else:
-        job.apply_node_config(NodeConfig(is_result_ephemeral=True))
     return job
 
 

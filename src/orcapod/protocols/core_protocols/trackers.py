@@ -52,6 +52,18 @@ class TrackerProtocol(Protocol):
         """
         ...
 
+    def records_pipeline_steps(self) -> bool:
+        """Whether the tracker records steps into a job or pipeline graph.
+
+        Only such a tracker gives a step what ``ephemeral=True`` asks for: a job
+        node whose results the job holds for the session (ITL-2184). A tracker
+        that logs or watches invocations returns ``False``.
+
+        Returns:
+            bool: True for a job or a pipeline, False otherwise.
+        """
+        ...
+
     def record_operator_pod_invocation(
         self,
         pod: OperatorPodProtocol,
@@ -79,6 +91,7 @@ class TrackerProtocol(Protocol):
         pod: FunctionPodProtocol,
         input_stream: StreamProtocol,
         label: str | None = None,
+        ephemeral: bool = False,
     ) -> None:
         """
         Record a function pod invocation in the computational graph.
@@ -93,6 +106,8 @@ class TrackerProtocol(Protocol):
         Args:
             pod: The function pod that was invoked
             input_stream: The input stream used for this invocation
+            label: Optional display label for the recorded step.
+            ephemeral: Whether the step's new results are held for the session only.
         """
         ...
 
@@ -195,6 +210,7 @@ class TrackerManagerProtocol(Protocol):
         pod: FunctionPodProtocol,
         input_stream: StreamProtocol,
         label: str | None = None,
+        ephemeral: bool = False,
     ) -> None:
         """
         Record a function pod invocation in all active trackers.
@@ -207,6 +223,7 @@ class TrackerManagerProtocol(Protocol):
             pod: The function pod to record in all active trackers
             input_stream: The input stream to record in all active trackers
             label: The label to associate with the recording
+            ephemeral: Whether the step's new results are held for the session only.
         """
         ...
 

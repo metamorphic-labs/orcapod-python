@@ -163,6 +163,8 @@ class FunctionInvocation(PodInvocation):
         pod: A ``FunctionPodProtocol`` instance.
         input_streams: Tuple with exactly one stream.
         label: Optional display label.
+        ephemeral: Whether the step's new results are held for the session only
+            (ITL-2184). Part of no identity.
 
     Raises:
         ValueError: If ``input_streams`` does not contain exactly one element.
@@ -173,6 +175,7 @@ class FunctionInvocation(PodInvocation):
         pod: "FunctionPodProtocol",
         input_streams: "tuple[StreamProtocol, ...]",
         label: str | None = None,
+        ephemeral: bool = False,
     ) -> None:
         if len(input_streams) != 1:
             raise ValueError(
@@ -180,6 +183,12 @@ class FunctionInvocation(PodInvocation):
                 f"got {len(input_streams)}."
             )
         super().__init__(pod=pod, input_streams=input_streams, label=label)
+        self._ephemeral = ephemeral
+
+    @property
+    def ephemeral(self) -> bool:
+        """Whether the step's new results are held for the session only."""
+        return self._ephemeral
 
 
 class OperatorInvocation(PodInvocation):

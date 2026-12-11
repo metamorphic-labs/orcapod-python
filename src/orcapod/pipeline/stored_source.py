@@ -15,7 +15,11 @@ from urllib.parse import urlsplit
 from weakref import finalize
 
 from orcapod.contexts import resolve_saved_context
-from orcapod.core.nodes.function_node import FunctionJobNode, StoredFunctionTables
+from orcapod.core.nodes.function_node import (
+    EPHEMERAL_KEY,
+    FunctionJobNode,
+    StoredFunctionTables,
+)
 from orcapod.core.nodes.operator_node import OperatorJobNode
 from orcapod.core.streams.base import typed_arrow_schemas
 from orcapod.databases.delta_lake_databases import DeltaTableDatabase
@@ -419,6 +423,9 @@ def stored_node_config(
         "node_type": node.node_type,
         "node_uri": list(node.node_uri),
         "content_hash": (run_hash or node.content_hash()).to_string(),
+        # The rows of the stored view also hold the writer's node hash (ITL-2237):
+        # a reopened node has no upstreams to compute it from.
+        "node_hash": node._stored_view_node_hash().to_string(),  # pyright: ignore[reportPrivateUsage]  # selected by the stored view
         "pipeline_hash": _stored_view_pipeline_hash(node),
         "data_context_key": node.data_context_key,
         "table_scope": node._table_scope,  # pyright: ignore[reportPrivateUsage]  # descriptor field
@@ -453,6 +460,7 @@ def stored_node_config(
                 "result_path": list(tables.result_path),
             }
         descriptor[FALL_THROUGH_TAGS_KEY] = list(node.declared_data_tags())
+        descriptor[EPHEMERAL_KEY] = node.ephemeral
     else:
         descriptor["cache_mode"] = node.cache_mode.value
     # A reopened node saves the locations it was loaded from, as given.
@@ -470,6 +478,7 @@ _REQUIRED_TEXT_FIELDS = (
     "label",
     "node_type",
     "content_hash",
+    "node_hash",
     "pipeline_hash",
     "data_context_key",
     "table_scope",
@@ -486,7 +495,7 @@ def _require_descriptor_fields(descriptor: object) -> None:
         for key in _REQUIRED_TEXT_FIELDS
     ):
         raise InvalidStoredNodeError("invalid stored node descriptor")
-    for key in ("content_hash", "pipeline_hash"):
+    for key in ("content_hash", "pipeline_hash", "node_hash"):
         try:
             _ = ContentHash.from_string(fields[key])
         except ValueError:
@@ -499,8 +508,9 @@ def _require_descriptor_fields(descriptor: object) -> None:
         fields.get("output_schema"), dict
     ):
         raise InvalidStoredNodeError("invalid stored node descriptor")
-    if fields["node_type"] != "operator" and not isinstance(
-        fields.get("result_record_path"), list
+    if fields["node_type"] != "operator" and not (
+        isinstance(fields.get("result_record_path"), list)
+        and isinstance(fields.get(EPHEMERAL_KEY), bool)
     ):
         raise InvalidStoredNodeError("invalid stored node descriptor")
 
@@ -549,12 +559,14 @@ def stored_node_config_for_resave(config: dict[str, Any]) -> dict[str, Any] | No
             "node_type",
             "node_uri",
             "content_hash",
+            "node_hash",
             "pipeline_hash",
             "data_context_key",
             "table_scope",
             "cache_mode",
             "result_record_path",
             FALL_THROUGH_TAGS_KEY,
+            EPHEMERAL_KEY,
         )
         if key in descriptor
     }
@@ -819,6 +831,7 @@ def resolve_stored_node(
             databases=databases,
             job_content_hash=content_hash,
             stored_tables=_discovered_tables(descriptor),
+            job_node_hash=descriptor["node_hash"],
         )
         result_reader = node._cached_function_pod  # pyright: ignore[reportPrivateUsage]  # descriptor-backed result table
         assert result_reader is not None
@@ -835,6 +848,7 @@ def resolve_stored_node(
             databases=databases,
             job_content_hash=content_hash,
             restore_cache_path=True,
+            job_node_hash=descriptor["node_hash"],
         )
     else:
         raise ValueError("Unknown stored source node type")

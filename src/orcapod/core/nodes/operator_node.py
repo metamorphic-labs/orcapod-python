@@ -32,7 +32,6 @@ from typing_extensions import override
 from orcapod import contexts
 from orcapod.core.base import isolating_identity_hashes
 from orcapod.core.nodes.provenance_methods import ProvenanceMethods
-from orcapod.core.nodes.stored_source_alias import StoredSourceAlias
 from orcapod.core.data_tags import (
     mark_data_tags,
     data_tag_names,
@@ -77,6 +76,7 @@ from orcapod.core.streams.view import (
     head_of,
 )
 from orcapod.core.tracker import DEFAULT_TRACKER_MANAGER
+from orcapod.core.nodes.marked_job_refusal import clean_up_after_refusal
 from orcapod.core.nodes.staleness import RunHoldingNode
 from orcapod.core.database_writes import track_database_write
 from orcapod.errors import (
@@ -463,6 +463,7 @@ class OperatorNodeBase(StreamBase):
             ValueError: If the node caches (``LOG`` or ``REPLAY``) and a source
                 feeding ``value`` is restricted (ITL-1218); nothing changes.
         """
+        self._refuse_if_job_marked("change a node of")
         from orcapod.pipeline.restrictions import refuse_restricted_operator_cache
 
         if self._captured_rewire_is_noop(tuple(value)):
@@ -957,9 +958,7 @@ class OperatorNode(OperatorNodeBase):
 # ---------------------------------------------------------------------------
 
 
-class OperatorJobNode(
-    StoredSourceAlias, ProvenanceMethods, RunHoldingNode, OperatorNodeBase
-):
+class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
     """DB-backed execution node for operator pod invocations.
 
     Stream node representing an operator invocation with optional DB persistence.
@@ -999,7 +998,28 @@ class OperatorJobNode(
 
     _PUBLICATION_UNAVAILABLE = "publications do not include operator results"
 
-    _committed_run_content_hash: ContentHash | None = None
+    _committed_run: tuple[ContentHash, ContentHash, tuple[str, ...]] | None = None
+    # The writer of the saved run of a reopened node.
+    _saved_node_hash: str | None = None
+
+    def _live_node_hash(self) -> ContentHash:
+        """Identify the current wiring, or the writer of a read-only node's rows."""
+        if self._operator is None and self._saved_node_hash is not None:
+            return ContentHash.from_string(self._saved_node_hash)
+        return self.node_hash()
+
+    def _stored_view_node_hash(self) -> ContentHash:
+        """Return the node hash of the rows the stored view reads (ITL-2237).
+
+        The run this node committed in this process is read under the node hash
+        it was written with; a reopened node's saved run under the node hash
+        saved with it; any other node's under its live node hash.
+        """
+        if self._committed_run is not None:
+            return self._committed_run[1]
+        if self._saved_node_hash is not None:
+            return ContentHash.from_string(self._saved_node_hash)
+        return self._live_node_hash()
 
     def _object_hash(self) -> ContentHash:
         """Key a runnable operator by its bindings independently of the stored run."""
@@ -1013,8 +1033,8 @@ class OperatorJobNode(
     @property
     def _stored_run_content_hash(self) -> ContentHash | None:
         """Resolve the stored view's key independently of the live inputs."""
-        if self._committed_run_content_hash is not None:
-            return self._committed_run_content_hash
+        if self._committed_run is not None:
+            return self._committed_run[0]
         if self._saved_run_content_hash is not None:
             return ContentHash.from_string(self._saved_run_content_hash)
         return None
@@ -1027,6 +1047,8 @@ class OperatorJobNode(
     @property
     def _stored_view_table_path(self) -> tuple[str, ...]:
         """Path of the cache table selected by the stored view."""
+        if self._committed_run is not None:
+            return self._committed_run[2]
         run_hash = self._stored_run_content_hash
         if self._operator is None or run_hash is None:
             return self._stored_table_path
@@ -1091,6 +1113,7 @@ class OperatorJobNode(
             label, table scope, and tracker manager.  Its ``content_hash()`` /
             ``pipeline_hash()`` are identical to those of this ``OperatorJobNode``.
         """
+        self._refuse_if_job_marked("read a node of")
         return OperatorNode(
             operator=self._operator,
             input_streams=self._input_streams,
@@ -1101,6 +1124,7 @@ class OperatorJobNode(
 
     def set_ephemeral_database(self, database: "ArrowDatabaseProtocol | None") -> None:
         """No-op — full ephemeral support for operators is deferred to ITL-509."""
+        self._refuse_if_job_marked("change a node of")
 
     # ------------------------------------------------------------------
     # Override clear_cache to also clear output stream caches
@@ -1112,6 +1136,7 @@ class OperatorJobNode(
         The node then holds no run: it is stale and reads empty, as before its first run
         in this process (ITL-1095). Rows it stored stay stored (``stored_source()``).
         """
+        self._refuse_if_job_marked("change a node of")
         super().clear_cache()  # clears _node_identity_path_cache + _update_modified_time
         self._cached_output_stream = None
         self._cached_output_table = None
@@ -1131,6 +1156,7 @@ class OperatorJobNode(
         """Refuse a database that cannot store this node's cache (ITL-1162).
 
         With caching on, checks the cache's own columns (``__node_content_hash``,
+        ``__node_hash``,
         ``__data_context``, and the entry id and insertion time every row is stored
         with, ``_stored_only_fields``). For writable SpiralDB, it also checks the
         output columns whose Arrow types are known without reading rows.
@@ -1143,6 +1169,7 @@ class OperatorJobNode(
             UnstorableColumnError: If the database cannot store a column, naming
                 this node.
         """
+        self._refuse_if_job_marked("read a node of")
         if self._excluded_from_publication or cache_mode == CacheMode.OFF:
             return
         require_database_keeps_marker(pipeline_database, stream_data_tags(self))
@@ -1157,6 +1184,7 @@ class OperatorJobNode(
                 pa.schema(
                     [
                         pa.field(constants.NODE_CONTENT_HASH_COL, pa.large_binary()),
+                        pa.field(constants.NODE_HASH_COL, pa.large_binary()),
                         data_context_field(),
                         *_stored_only_fields(),
                     ]
@@ -1191,6 +1219,7 @@ class OperatorJobNode(
                 the cache is kept under the node's identity, which a restriction is
                 not part of. Nothing is attached.
         """
+        self._refuse_if_job_marked("change a node of")
         from orcapod.pipeline.restrictions import refuse_restricted_operator_cache
 
         refuse_restricted_operator_cache(self, cache_mode)
@@ -1232,6 +1261,7 @@ class OperatorJobNode(
         restore_cache_path: bool = False,
         fresh_run: bool = False,
         excluded_from_publication: bool = False,
+        job_node_hash: str | None = None,
     ) -> OperatorJobNode:
         """Construct an OperatorJobNode from a serialized descriptor.
 
@@ -1260,6 +1290,7 @@ class OperatorJobNode(
                 load that skips reconstructing the operator.
             fresh_run: Use the restored operator as a fresh step in a pipeline job template.
             excluded_from_publication: Keep graph metadata without opening an operator reader.
+            job_node_hash: The labelled node hash of the writer of the saved rows.
 
         Returns:
             A new ``OperatorJobNode`` instance.
@@ -1308,6 +1339,7 @@ class OperatorJobNode(
             # names the table the run's rows are stored in.
             node._stored_pipeline_hash = descriptor.get("pipeline_hash")
             node._saved_run_content_hash = job_content_hash
+            node._saved_node_hash = job_node_hash
             node._expected_row_count = expected_row_count
             node._load_status = LoadStatus.FULL
             node._loaded = not fresh_run
@@ -1365,6 +1397,7 @@ class OperatorJobNode(
         node._descriptor = descriptor
         node._stored_schema = descriptor.get("output_schema", {})
         node._saved_run_content_hash = job_content_hash
+        node._saved_node_hash = job_node_hash
         node._expected_row_count = expected_row_count
         node._stored_pipeline_hash = descriptor.get("pipeline_hash")
         node._stored_pipeline_path = tuple(descriptor.get("pipeline_path", ()))
@@ -1546,35 +1579,49 @@ class OperatorJobNode(
         )
 
     def _filter_by_content_hash(
-        self, table: pa.Table, content_hash: ContentHash
+        self,
+        table: pa.Table,
+        content_hash: ContentHash,
+        node_hash: ContentHash,
     ) -> pa.Table:
-        """Filter *table* to rows whose ``NODE_CONTENT_HASH_COL`` matches the run.
+        """Filter *table* to the rows of the run: its content hash and node hash.
 
-        Only applied when ``table_scope="pipeline_hash"`` because in that mode
-        multiple runs share the same DB table and must be disambiguated at read
-        time.  In ``"content_hash"`` mode every run has its own table.
+        Applied in both table scopes (ITL-2237). In ``"pipeline_hash"`` scope the
+        runs of every node with one pipeline hash share the table; in
+        ``"content_hash"`` scope the table is the content hash's, but two jobs that
+        bind the same sources under other slot names have one content hash and two
+        node hashes, and share it.
         """
-        if self._table_scope != "pipeline_hash":
-            return table
         col_name = constants.NODE_CONTENT_HASH_COL
         if col_name not in table.column_names:
             raise ValueError(
-                f"Cannot isolate records for table_scope='pipeline_hash': "
+                f"Cannot isolate records for table_scope={self._table_scope!r}: "
                 f"required column {col_name!r} is missing from the stored table. "
                 "This may indicate records written by an older version of the code."
             )
         col_type = table.schema.field(col_name).type
         if col_type != pa.large_binary():
             raise ValueError(
-                f"Cannot isolate records for table_scope='pipeline_hash': "
+                f"Cannot isolate records for table_scope={self._table_scope!r}: "
                 f"column {col_name!r} has type {col_type!r}, expected large_binary. "
                 "This table was written by an older version of the code that stored "
                 "this column as large_string. Drop and recreate the affected pipeline "
                 "DB tables (see docs/dev/design_issues/ ON1)."
             )
-        own_hash = content_hash.to_prefixed_digest()
-        mask = pc.equal(table.column(col_name), own_hash)
-        return table.filter(mask)
+        # One table holds the rows of every node with one pipeline hash, also of
+        # nodes bound to the same sources under other slot names: a row is this
+        # node's when it holds its content hash and its node hash (ITL-2237).
+        from orcapod.core.nodes.function_node import own_rows_mask
+
+        return table.filter(
+            own_rows_mask(
+                table,
+                {
+                    col_name: content_hash.to_prefixed_digest(),
+                    constants.NODE_HASH_COL: node_hash.to_prefixed_digest(),
+                },
+            )
+        )
 
     # ------------------------------------------------------------------
     # Computation and caching
@@ -1644,10 +1691,9 @@ class OperatorJobNode(
         # run-scoped: identical rows from different runs carry a different
         # NODE_CONTENT_HASH_COL value and therefore hash to different record IDs,
         # preventing skip_duplicates=True from silently dropping a later run's rows.
-        # When table_scope="pipeline_hash" this column is also used at read time by
-        # _filter_by_content_hash to isolate rows belonging to the current run.
-        # In content_hash scope each run has its own isolated table so the column
-        # is present in storage but filtering is never applied on reads.
+        # The column is also used at read time by _filter_by_content_hash, with the
+        # node hash below, to isolate the rows of the current run, in both table
+        # scopes (ITL-2237).
         n_rows = output_table.num_rows
         node_content_hash = self.content_hash()
         # The node content hash enters the hashed row as it is stored, with its label:
@@ -1660,7 +1706,20 @@ class OperatorJobNode(
             ),
         )
 
-        # Per-row record hashes for dedup: hash(tag + data + system_tags + node_content_hash).
+        # The node hash of the node that writes the rows (ITL-2237) is part of the
+        # row key too: two jobs that bind the same sources under other slot names
+        # have one content hash and two node hashes, and each keeps its rows. It
+        # selects a stored view with the content hash.
+        output_table = output_table.append_column(
+            pa.field(constants.NODE_HASH_COL, pa.large_binary()),
+            pa.array(
+                [self._live_node_hash().to_prefixed_digest()] * n_rows,
+                type=pa.large_binary(),
+            ),
+        )
+
+        # Per-row record hashes for dedup:
+        # hash(tag + data + system_tags + node_content_hash + node_hash).
         # The same pass gives each row its entry id: its tags, system tags and the
         # hash of its data (``row_ids.entry_id``), the id a side effect keys the
         # row by. It is no part of the row key.
@@ -1722,7 +1781,11 @@ class OperatorJobNode(
             raise OrcapodDatabaseWriteError(path, node_label=self.label) from exc
 
         self._cached_output_table = output_table.drop(
-            [self.HASH_COLUMN_NAME, constants.NODE_CONTENT_HASH_COL]
+            [
+                self.HASH_COLUMN_NAME,
+                constants.NODE_CONTENT_HASH_COL,
+                constants.NODE_HASH_COL,
+            ]
         )
 
     def _stage_committed_run(self, publication: RunPublication) -> None:
@@ -1732,7 +1795,13 @@ class OperatorJobNode(
                 previous_hash = self._stored_run_content_hash
                 run_hash = self.content_hash()
                 publication.stage(
-                    self, _committed_run_content_hash=run_hash, _expected_row_count=None
+                    self,
+                    _committed_run=(
+                        run_hash,
+                        self._live_node_hash(),
+                        self._stored_table_path,
+                    ),
+                    _expected_row_count=None,
                 )
                 if run_hash != previous_hash:
                     publication.invalidations.append(self._invalidate_identity_chains)
@@ -1768,7 +1837,8 @@ class OperatorJobNode(
         A derived source can retain the time to choose which stored row to serve.
 
         Returns:
-            The rows, with ``HASH_COLUMN_NAME`` and ``NODE_CONTENT_HASH_COL`` and without
+            The rows, with ``HASH_COLUMN_NAME``, ``NODE_CONTENT_HASH_COL`` and
+            ``NODE_HASH_COL`` and without
             the ``__data_context`` column, or ``None`` when the table does not exist.
 
         Raises:
@@ -1794,6 +1864,7 @@ class OperatorJobNode(
                 (
                     self.HASH_COLUMN_NAME,
                     constants.NODE_CONTENT_HASH_COL,
+                    constants.NODE_HASH_COL,
                     constants.DATA_CONTEXT_COL,
                     *_STORED_ONLY_COLUMNS,
                 ),
@@ -1882,10 +1953,16 @@ class OperatorJobNode(
         stored = self._read_current_context_records(
             path, include_recorded_at=include_recorded_at
         )
-        if stored is None or self._table_scope == "content_hash":
+        if stored is None:
             return stored
         run_hash = self._stored_run_content_hash if stored_view else None
-        return self._filter_by_content_hash(stored, run_hash or self.content_hash())
+        if run_hash is None:
+            return self._filter_by_content_hash(
+                stored, self.content_hash(), self._live_node_hash()
+            )
+        return self._filter_by_content_hash(
+            stored, run_hash, self._stored_view_node_hash()
+        )
 
     def _load_cached_stream_from_db(
         self, *, stored_view: bool
@@ -1911,7 +1988,11 @@ class OperatorJobNode(
             # Drop internal columns that must not surface to stream consumers.
             cols_to_drop = [
                 c
-                for c in [constants.NODE_CONTENT_HASH_COL, self.HASH_COLUMN_NAME]
+                for c in [
+                    constants.NODE_CONTENT_HASH_COL,
+                    constants.NODE_HASH_COL,
+                    self.HASH_COLUMN_NAME,
+                ]
                 if c in records_table.column_names
             ]
             if cols_to_drop:
@@ -1920,6 +2001,7 @@ class OperatorJobNode(
 
     def get_cached_output(self) -> StreamProtocol | None:
         """Read the stored view in REPLAY mode, without holding a run's output."""
+        self._refuse_if_job_marked("read a node of")
         return self._load_cached_stream_from_db(stored_view=True)
 
     def execute(
@@ -1949,6 +2031,7 @@ class OperatorJobNode(
                 feeding ``input_streams`` is restricted (ITL-1218); nothing is
                 read, computed or written.
         """
+        self._refuse_if_job_marked("run")
         from orcapod.pipeline.observer import NoOpObserver
         from orcapod.pipeline.restrictions import refuse_restricted_operator_cache
 
@@ -2148,8 +2231,10 @@ class OperatorJobNode(
             SourceSpecMismatchError: If a bound source now depends on a bindable slot
                 or the live inputs contain a cycle (ITL-1559).
         """
+        self._refuse_if_job_marked("run")
         from orcapod.pipeline.node_run import (
             database_write_scope,
+            refuse_ephemeral_steps_that_store,
             refuse_interrupted_job_install,
         )
         from orcapod.pipeline.restrictions import refuse_restriction_conflicts
@@ -2158,11 +2243,15 @@ class OperatorJobNode(
             require_live_source_bindings,
         )
 
+        # A job an interrupted operation marked refuses first (ITL-2210).
+        refuse_interrupted_job_install(self)
         if self._excluded_from_publication or self._operator is None:
             raise self._cannot_compute_error()
         require_live_source_bindings([self])
         require_consistent_sources([(f"node {self.label!r}", self)])
-        refuse_interrupted_job_install(self)
+        # An ephemeral step it depends on whose function, through a proxy's binding,
+        # would store its results is refused before any source is read (ITL-2184).
+        refuse_ephemeral_steps_that_store(self)
         # A source read under two restrictions, or a caching operator over a restricted
         # source, is refused before any source is checked and before anything is
         # computed or written (ITL-1218).
@@ -2312,8 +2401,13 @@ class OperatorJobNode(
         Returns:
             The row count.
         """
-        current = self._current_output()
-        return 0 if current is None else current.as_table().num_rows
+        # An inspection: it counts the held output table (ITL-2210).
+        if self._cached_output_stream is None:
+            self._require_live_bindings(inspecting=True)
+            return 0
+        if self.is_stale:
+            return 0
+        return self._cached_output_stream.as_table().num_rows
 
     def iter_data(self) -> Iterator[tuple[TagProtocol, DataProtocol]]:
         """Return an iterator over the (tag, data) rows of the node's current run.
@@ -2322,11 +2416,15 @@ class OperatorJobNode(
         latest ``run()``, ``execute()`` or ``async_execute()``; nothing before a run in
         this process, after ``clear_cache()`` or once the node is stale, in every cache
         mode (ITL-1095). ``stored_source()`` reads what the node stored (``LOG``).
+
+        A generator: the job is checked when the iterator is first advanced, so an
+        iterator taken before an interruption reads nothing after it (ITL-2210).
         """
+        self._refuse_if_job_marked("read a node of")
         current = self._current_output()
         if current is None:
-            return iter([])
-        return current.iter_data()
+            return
+        yield from current.iter_data()
 
     def as_table(
         self,
@@ -2353,6 +2451,7 @@ class OperatorJobNode(
         built from the node's Python output schema: an ``int8`` column reads as
         ``int64`` and the system-tag columns are absent (ITL-1089, ITL-985).
         """
+        self._refuse_if_job_marked("read a node of")
         if self._excluded_from_publication:
             raise self._cannot_compute_error()
         current = self._current_output()
@@ -2382,6 +2481,7 @@ class OperatorJobNode(
         and to ``stored_source()``, in every cache mode; once stale it says its inputs
         changed (ITL-1095). The database is never read. See ``StreamBase.head``.
         """
+        self._refuse_if_job_marked("read a node of")
         check_head_size(n)
         config = ColumnConfig.handle_config(columns, all_info=all_info)
         if self._excluded_from_publication:
@@ -2439,6 +2539,7 @@ class OperatorJobNode(
             InputValidationError: If the stored table and the node disagree on which
                 tags are data-tags.
         """
+        self._refuse_if_job_marked("read a node of")
         if self._pipeline_database is None:
             return None
 
@@ -2456,7 +2557,11 @@ class OperatorJobNode(
         # Always drop internal row-level columns.
         drop_columns = [
             c
-            for c in [constants.NODE_CONTENT_HASH_COL, self.HASH_COLUMN_NAME]
+            for c in [
+                constants.NODE_CONTENT_HASH_COL,
+                constants.NODE_HASH_COL,
+                self.HASH_COLUMN_NAME,
+            ]
             if c in results.column_names
         ]
         if not column_config.meta and not column_config.all_info:
@@ -2515,8 +2620,8 @@ class OperatorJobNode(
         """Return a DerivedSource backed by the DB records of this node.
 
         The default id in both forms is
-        ``derived_v1:<job path>:<algorithm label>:<hex>``, using the job name and
-        this node's content hash.
+        ``derived_v1:<job path>:<label>:<hex>:<label>:<hex>``, using the job name,
+        the content hash and the writer's node hash.
 
         Args:
             tags_as_data: Maps a tag column of this node to the name of a data
@@ -2536,6 +2641,7 @@ class OperatorJobNode(
             InputValidationError: If ``tags_as_data`` is not valid for this
                 node's columns.
         """
+        self._refuse_if_job_marked("read a node of")
         if self._excluded_from_publication:
             raise self._cannot_compute_error()
         if self._pipeline_database is None:
@@ -2591,6 +2697,12 @@ class OperatorJobNode(
                 feeding its ``upstreams`` (which the channels carry) is restricted
                 (ITL-1218); the output is closed, nothing read or written.
         """
+        try:
+            self._refuse_if_job_marked("run")
+        except BaseException as error:
+            # The output is closed, so no reader waits on a refused run (ITL-2210).
+            await clean_up_after_refusal(error, lambda: output.close())
+            raise
         from orcapod.pipeline.observer import NoOpObserver
         from orcapod.pipeline.restrictions import refuse_restricted_operator_cache
 
@@ -2774,6 +2886,19 @@ class OperatorJobNode(
                 feeding its ``upstreams`` is restricted (ITL-1218); nothing is
                 read or written, and the output fails.
         """
+        try:
+            self._refuse_if_job_marked("run")
+        except BaseException as error:
+            # The output fails and every input closes, so no reader waits on a
+            # refused run (ITL-2210).
+            from orcapod.core.operators.static_output_pod import close_inputs
+
+            await clean_up_after_refusal(
+                error,
+                lambda failed=error: output.fail(failed),
+                lambda failed=error: close_inputs(inputs, failed),
+            )
+            raise
         from orcapod.core.operators.static_output_pod import close_inputs
         from orcapod.pipeline.observer import NoOpObserver
         from orcapod.pipeline.restrictions import refuse_restricted_operator_cache

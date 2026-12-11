@@ -26,7 +26,6 @@ from orcapod.core.nodes.function_node import FunctionJobNode
 from orcapod.databases import InMemoryArrowDatabase
 from orcapod.errors import OrcapodDatabaseReadError, TableListingNotSupportedError
 from orcapod.hashing.labelled_hash import canonical_json
-from orcapod.operators import Join
 from orcapod.pipeline.repository import (
     PIPELINE_DOCUMENT_HASH_LABEL,
     PIPELINE_IDENTITY_HASH_LABEL,
@@ -593,28 +592,6 @@ def test_rebinding_a_rebuildable_slot_of_a_loaded_job_changes_the_hash(
     assert _hash(loaded) != published.job_hash
 
 
-class _CustomJoin(Join):
-    """A user's operator: Orcapod defines no node hash for it (ITL-1848)."""
-
-
-def test_a_job_with_a_custom_operator_publishes() -> None:
-    """A custom operator has no node hash; publication still succeeds, as on main."""
-
-    def build(left_id: str) -> Callable[[], object]:
-        def inner() -> None:
-            left, right = _joined_rows(left_id, "x"), _joined_rows("right", "y")
-            _ = add.pod(_CustomJoin()(left, right, label="joined"), label="total")
-
-        return inner
-
-    first, again, other = _job(build("left")), _job(build("left")), _job(build("other"))
-    with pytest.raises(ValueError, match="custom operator"):
-        _ = first.nodes["joined"].node_hash()
-    published = PipelineRepository(InMemoryArrowDatabase()).publish(first)
-    assert published.job_hash == _hash(again)
-    assert published.job_hash != _hash(other)
-
-
 def test_an_unbound_slot_of_a_loaded_job_hashes_as_never_bound(
     tmp_path: Path,
 ) -> None:
@@ -669,32 +646,6 @@ def test_a_store_that_cannot_list_its_tables_still_serves_reads(
     warned = [r for r in caplog.records if "another layout" in r.getMessage()]
     assert len(warned) == 1
     assert "listing denied" in warned[0].getMessage()
-
-
-class _OtherCustomJoin(Join):
-    """A second user's operator with the same inputs and arguments."""
-
-
-def test_two_custom_operators_are_told_apart_without_a_node_hash() -> None:
-    """Only the node hash is missing: content and pipeline hash name the operator."""
-
-    def build(operator: type[Join]) -> Callable[[], object]:
-        def inner() -> None:
-            left, right = _joined_rows("left", "x"), _joined_rows("right", "y")
-            _ = add.pod(operator()(left, right, label="joined"), label="total")
-
-        return inner
-
-    first, second = _job(build(_CustomJoin)), _job(build(_OtherCustomJoin))
-    for label in ("joined", "total"):
-        for job in (first, second):
-            with pytest.raises(ValueError, match="custom operator"):
-                _ = job.nodes[label].node_hash()
-        assert first.nodes[label].pipeline_hash() != second.nodes[label].pipeline_hash()
-    repository = PipelineRepository(InMemoryArrowDatabase())
-    published = [repository.publish(job) for job in (first, second)]
-    assert published[0].job_hash != published[1].job_hash
-    assert [entry.version for entry in published] == [1, 2]
 
 
 def test_a_store_that_cannot_list_at_all_warns_once_and_serves_reads(

@@ -300,6 +300,7 @@ class TestFinding3CachedDefaultDerivedSource:
             assert (
                 reloaded.source_id
                 == f"derived_v1:calc:{job.nodes['calc'].content_hash().to_string()}"
+                f":{job.nodes['calc'].node_hash().to_string()}"
             )
             # Compare the slot name across both reload paths. Binding over the
             # fallback proxy requires a zero-row schema with system-tag columns.

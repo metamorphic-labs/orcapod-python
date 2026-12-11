@@ -1,11 +1,11 @@
-"""ITL-1280: does ``node.as_source()`` keep its origin's Arrow types?
+"""ITL-1280: does ``node.stored_source()`` keep its origin's Arrow types?
 
 Run: ``uv run python docs/dev/scripts/itl_640/itl_1280_as_source_types.py``
 
 For each narrow or unit-bearing Arrow type, as a tag and as a data column, over an
 operator node (``map_data``, CacheMode.LOG) and a function node (tag only: a function
 node's data are its declared outputs), on an in-memory and a Delta database, by the
-sync and the async run: the type ``as_source()`` reports before the run (no rows) and
+sync and the async run: the type ``stored_source()`` reports before the run (no rows) and
 after it (stored rows), against the node's own type. Prints one line per case.
 """
 
@@ -93,8 +93,8 @@ def measure(type_name: str, role: str, node_kind: str, db_kind: str, path: str) 
             pipeline_database=database.at("j"), cache_mode=CacheMode.LOG
         )
     try:
-        before = node.as_source().as_table().schema.field(name).type
-        before_hash = node.as_source().pipeline_hash()
+        before = node.stored_source().as_table().schema.field(name).type
+        before_hash = node.stored_source().pipeline_hash()
     except Exception as exc:  # noqa: BLE001
         return f"before: {type(exc).__name__}: {str(exc)[:120]}"
     try:
@@ -103,8 +103,8 @@ def measure(type_name: str, role: str, node_kind: str, db_kind: str, path: str) 
         return f"run: {type(exc).__name__}: {str(exc)[:120]}"
     own = node.as_table().schema.field(name).type
     try:
-        after = node.as_source().as_table().schema.field(name).type
-        after_hash = node.as_source().pipeline_hash()
+        after = node.stored_source().as_table().schema.field(name).type
+        after_hash = node.stored_source().pipeline_hash()
     except Exception as exc:  # noqa: BLE001
         return f"after: {type(exc).__name__}: {str(exc)[:140]}"
     ok = before == after == own == column.type and before_hash == after_hash

@@ -49,7 +49,8 @@ print(job.bmi.as_table().sort_by("subject_id").to_pylist())
 Use `job.bmi` to reach the node labeled `bmi`. Use `job.nodes[label]` for exact-string
 lookup, including labels held in a variable, labels that cannot be written as
 Python identifiers, labels starting with `_`, and labels that collide with an
-existing attribute such as `run`. Use `sorted(job.nodes)` to list the labels.
+existing attribute such as `run` or `publication`. Use `sorted(job.nodes)` to
+list the labels.
 
 Python normalizes identifiers to NFKC when parsing dot expressions, so dot access
 can select a different saved label. For example, `job.K` looks up `K`, while
@@ -255,6 +256,10 @@ run and computes nothing on a second `run()`.
 A job created without a database can be recorded but not run. Give it one later with
 `job.bind(database=...)`; `run()` without a database raises `ValueError`.
 
+A step recorded with `ephemeral=True` (`pod(stream, label="...", ephemeral=True)`) is the
+exception: its results are held for the session in the job's in-memory ephemeral database and
+not stored. [Ephemeral Results](ephemeral-results.md) explains when to use it.
+
 ### Sharing function results between jobs
 
 A function's results depend only on the function and its input values, not on the job
@@ -350,6 +355,32 @@ checking for it again. Jobs that share a result database share stored results. A
 call the function again if the result was discarded or deleted. To perform an action for
 each row, use a
 [`SideEffectPod`](function-pods.md#side-effects-in-a-job-delivered-by-a-run-never-by-a-read).
+
+### Reading a job's databases
+
+Three read-only properties say where a job keeps what it writes. Change the first two with
+`job.bind(...)` and the third with `job.set_ephemeral_database(...)`.
+
+- `job.database`: the database the job writes its nodes' records to (each function node's
+  pipeline records, operator caches, side-effect logs), under the job's name, and its
+  function results too unless `result_database` is set. `None` for a job created without
+  one, and for a loaded job whose saved database binding could not be opened (bind one with
+  `job.bind(database=...)`).
+- `job.result_database`: the separate database for function results, as given, or `None`
+  when the results are kept in `job.database` under `<job name>/_result`. Also `None` for a
+  loaded job whose saved separate result database could not be opened; its function results
+  are then not read from `<job name>/_result` either (bind one with
+  `job.bind(result_database=...)`).
+- `job.ephemeral_database`: the database that holds the results of ephemeral steps for the
+  session, or `None` while the job has none. It is never saved: a loaded job starts with a
+  new one.
+
+```python
+print(job.database is database, job.result_database, job.ephemeral_database)
+# True None None
+print(study.database is not None, study.result_database is results)
+# True True
+```
 
 ### Result commit ordering
 
@@ -856,8 +887,40 @@ versions start again at 1. A database that cannot list its tables gives a
 warning instead, and the read goes on.
 Use `list_versions(name)` for the history and `load(name, ver=...)` for a
 specific version. Omitting `ver` loads the latest version.
+`publication(name, ver=...)` reads the record of one publication (the latest
+when `ver` is omitted) and raises `KeyError` when there is none.
+
+A job keeps the record of its publication in `job.publication`: the record
+`publish` returned, or the record of the publication `load` read, for a full
+load and a `read_only=True` view alike. Publishing again replaces it. It
+records that event only: a job changed after it was published or loaded keeps
+the record until it is published again. A new job, a job saved to or loaded
+from a file, and a job a template was added to have `None`. A publication
+whose record cannot be read still loads, with `None` and a logged warning.
+If a node is labeled `publication`, use `job.nodes["publication"]` to reach it,
+or `view.nodes["publication"]` to read its stored results from a read-only view.
+
+```python
+print(job.publication == publication)
+# True
+print(reader.publication(publication.name) == publication)
+# True
+print(published_job.publication == publication, published_sources.publication == publication)
+# True True
+print(loaded.publication)
+# None
+```
 A change confined to the run ID, status, unbound-source list, or advisory row
-counts keeps the same version. Changes to input rows that leave the saved job's
+counts keeps the same version. So does a change of restriction: by default
+`publish` saves each source without its run restriction (a `where()` subset, a
+`limit=`), since a restriction is in no identity, so a team that runs one pipeline
+over several key subsets and publishes after each run gets one version, and a
+loaded publication reads the unrestricted sources. Pass `keep_restrictions=True`
+to publish the restricted form (a version of its own when its restrictions differ
+from the latest publication's). A restriction that defines its source
+(`SpiralDBTableSource(..., source_id=..., restriction_defines_source=True)`, see
+[Sources](sources.md#a-restriction-that-defines-a-source)) is always kept: only the
+restrictions added on top of it are left out. Changes to input rows that leave the saved job's
 identities unchanged also keep the same version. Any other change to the saved
 document, such as a node label or a database binding, creates a new version.
 
@@ -876,12 +939,7 @@ discards its saved binding) enters with no content hash, and so does every node
 it feeds: they enter with their pipeline hash and, where it is defined, their
 node hash only. The bound nodes above such a node still enter with theirs, so binding another source to a bound
 slot changes the job hash even when the pipeline's last step reads an unbound
-slot. A node with no defined node hash (a custom operator, and every node below
-it) enters its node hash as null. Its pipeline hash is still defined and names
-the operator, and so is its content hash unless an unbound slot feeds it (then
-null, as above), so two jobs that differ only in their custom operator still
-get different job hashes; the null leaves out only that node's slot-name chain,
-which the source nodes above it enter. Node labels, the
+slot. Node labels, the
 pipeline name, the description, the author, database bindings and run state do
 not enter it, so two versions that differ only in a label or a database binding
 share one job hash. Any change to a node's
@@ -894,13 +952,43 @@ time, `pipeline_identity_v1` job hash, author, and optional description. Set `au
 explicitly or let it default to the PostgreSQL session user or authenticated SpiralDB principal.
 When the backend cannot report an identity, the default is `None`.
 
-Publish to each repository name from one writer at a time. If two writers
-choose the same version, `publish` checks the committed row whether the
-duplicate is detected during the add or at commit. A matching job hash and
-document hash return the stored publication with its original metadata,
+### Publishing from several places at once
+
+Several publishers can publish under the same name at the same time, on threads
+or in separate processes. Each opens its own `PipelineRepository` on the shared store.
+
+- When all publishers submit the same job definition, they get the same publication.
+- When each publisher submits a different definition, each gets its own version
+  after any required retry. Versions are numbered without a gap.
+- No successful publication is lost and each version has one stored row.
+- A publisher that loses the race for a version either receives the stored
+  publication, when it holds the same definition, or gets
+  `PipelinePublicationConflictError`. Publishing again uses the current history.
+
+Identical publishes reuse the latest matching publication when it is still the
+latest version. Interleaving different definitions can create a new version of a
+previously published definition, just as publishing an older definition again does
+when publishing sequentially.
+
+Within one process, the repository serializes each write and its committed readback.
+
+These guarantees hold for Delta Lake (`DeltaTableDatabase`), SQLite and PostgreSQL
+repositories. On a SpiralDB repository
+(`SpiralDBKeyedConnector(..., writable=True)`), it holds across processes only
+when every publisher's connector uses one shared `WriteLock` (see
+[the SpiralDB keyed database](spiraldb-keyed-database.md#optional-write-lock)).
+Without a shared write lock, SpiralDB keeps the last write of a version. Two
+publishers in separate processes can then both be told they published the same
+version while only one publication is stored, with no error. In that case,
+publish to a SpiralDB repository from one process at a time.
+
+Publishing writes only the repository's own table: no pipeline or result rows.
+
+When two publishers choose the same version, `publish` checks the committed row
+whether the duplicate is detected during the add or at commit. A matching job hash
+and document hash return the stored publication with its original metadata,
 including when the saved run IDs differ. Anything else raises
-`PipelinePublicationConflictError`. The losing writer can publish again
-against the current version.
+`PipelinePublicationConflictError`.
 If a flush fails before committing, retry the same publication on the same
 repository instance to reuse its original saved text and publication metadata.
 If readback fails and a newer job has a different hash, the retry can
@@ -932,7 +1020,7 @@ running the loaded job to replay stored results and skip misses. Use
 Pass `read_only=True` with either the latest or a pinned version to get a
 provisional `SourceOnlyPipelineJob` that reads sources and function results together
 in `published_sources.nodes` without importing function modules. A publication holds
-each source's configuration exactly as its `to_config()` writes it, so source implementations must keep
+each source's configuration as its `to_config()` writes it (without its run restriction, as above), so source implementations must keep
 secrets and rows out of that configuration. The read-only view opens a source under the
 reader's own access and bypasses source caches when you look up its slot. Listing the
 available readers or unavailable entries checks every slot. Reading stored function

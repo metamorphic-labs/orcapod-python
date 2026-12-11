@@ -131,7 +131,7 @@ def main() -> None:
         "   node content_hash equal:",
         j_old.nodes["ratio"].content_hash() == j_new.nodes["ratio"].content_hash(),
     )
-    stored = j_new.nodes["ratio"].as_source().as_table()
+    stored = j_new.nodes["ratio"].stored_source().as_table()
     print(
         "   stored view rows for the node (3 records):",
         stored.num_rows,

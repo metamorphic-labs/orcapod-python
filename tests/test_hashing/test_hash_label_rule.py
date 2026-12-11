@@ -636,10 +636,10 @@ class TestNamesHoldBareDigests:
         assert BARE_SHA256.fullmatch(schema_component.removeprefix("schema:"))
 
     def test_operator_table_path_holds_bare_digests(self) -> None:
-        """An operator-cache table path holds bare digests, then the layout (``odb_v3``)."""
+        """An operator-cache table path holds bare digests, then the layout (``odb_v4``)."""
         node, store = _run_cached_join()
         (path,) = store.list_sources()
-        assert path == node.node_identity_path + ("odb_v3",)
+        assert path == node.node_identity_path + ("odb_v4",)
         assert path[0] == "Join"
         assert BARE_SHA256.fullmatch(path[1]), path
         assert path[2].startswith("schema:")
@@ -671,12 +671,17 @@ class TestNamesHoldBareDigests:
         job, _ = _run_job()
         node = job.nodes["double"]
         labelled = node.content_hash().to_string()
-        from orcapod.core.identity_chains import CONTENT_HASH_LABEL
+        from orcapod.core.identity_chains import CONTENT_HASH_LABEL, NODE_HASH_LABEL
 
         assert labelled.startswith(f"{CONTENT_HASH_LABEL}:")
 
+        labelled_writer = node.node_hash().to_string()
+        assert labelled_writer.startswith(f"{NODE_HASH_LABEL}:")
+
         from_node = node.stored_source()
-        assert from_node.source_id == f"derived_v1:label_rule_job:{labelled}"
+        assert from_node.source_id == (
+            f"derived_v1:label_rule_job:{labelled}:{labelled_writer}"
+        )
 
         plain = DerivedSource(origin=node)
         assert plain.source_id == from_node.source_id

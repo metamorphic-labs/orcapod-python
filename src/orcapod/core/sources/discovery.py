@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import logging
 import re
-import warnings
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, cast
@@ -20,8 +19,8 @@ from orcapod.contexts.stored import (
 )
 from orcapod.core.data_function import declaration_for, function_output_schema_hash
 from orcapod.core.data_tags import stored_data_tags, without_tag_kind_marks
-from orcapod.core.nodes.stored_source_alias import ENTRY_AS_SOURCE_DEPRECATION_MESSAGE
 from orcapod.core.nodes.function_node import (
+    EPHEMERAL_KEY,
     FunctionJobNode,
     StoredFunctionTables,
     require_discoverable_pipeline_records,
@@ -59,7 +58,8 @@ _CONTEXT_FUNCTION_FOLDER = "side_effect_function"
 
 @dataclass(frozen=True, slots=True)
 class StoredFunctionResult:
-    """A stored node's results, identified by its function, folder and node hash."""
+    """A stored node's results, identified by its function, folder, node content
+    hash and node hash (ITL-2237)."""
 
     pipeline_name: tuple[str, ...] | None
     pipeline_path: tuple[str, ...]
@@ -68,6 +68,7 @@ class StoredFunctionResult:
     function_major: int
     function_type: str
     node_content_hash: ContentHash
+    node_hash: ContentHash
     arrow_schemas: tuple[pa.Schema, pa.Schema]
     pipeline_record_count: int
     _node: FunctionJobNode = field(repr=False, compare=False)
@@ -93,22 +94,12 @@ class StoredFunctionResult:
             return self._node.stored_source()
         name = (pipeline_name,) if isinstance(pipeline_name, str) else pipeline_name
         return self._node.stored_source(
-            source_id=derived_source_name(name, self.node_content_hash)
+            source_id=derived_source_name(name, self.node_content_hash, self.node_hash)
         )
 
-    def as_source(
-        self, *, pipeline_name: str | tuple[str, ...] | None = None
-    ) -> DerivedSource:
-        """Deprecated alias of ``stored_source()``, with the same arguments and result.
 
-        Kept for existing users (ITL-2219); issues a ``FutureWarning`` on every call.
-        Removal is ITL-2220.
-
-        Args:
-            pipeline_name: As for ``stored_source()``.
-        """
-        warnings.warn(ENTRY_AS_SOURCE_DEPRECATION_MESSAGE, FutureWarning, stacklevel=2)
-        return self.stored_source(pipeline_name=pipeline_name)
+# A stored node: its content hash and its node hash (ITL-2237).
+_StoredNodeKey = tuple[ContentHash, ContentHash]
 
 
 @dataclass(frozen=True, slots=True)
@@ -231,7 +222,7 @@ def _entry(
     pipeline: _PipelinePath,
     result_path: _Path,
     schemas: tuple[pa.Schema, pa.Schema],
-    node_hash: ContentHash,
+    node: _StoredNodeKey,
     pipeline_name: _Path | None,
     context_function: bool,
     count: int,
@@ -241,7 +232,8 @@ def _entry(
 
     name, _, major, type_id = pipeline.function.uri
     tags, data = schemas
-    node = FunctionJobNode.from_descriptor(
+    node_content_hash, node_hash = node
+    reader = FunctionJobNode.from_descriptor(
         {
             "label": name,
             "node_type": "side_effect_function" if context_function else "function",
@@ -255,12 +247,16 @@ def _entry(
             FALL_THROUGH_TAGS_KEY: tuple(
                 key for key in tags.names if key in data.names
             ),
+            # A discovered node only reads stored results and never computes, so
+            # it holds no session's results.
+            EPHEMERAL_KEY: False,
         },
         databases={"pipeline": database, "result": result_database},
-        job_content_hash=node_hash.to_string(),
+        job_content_hash=node_content_hash.to_string(),
         stored_tables=StoredFunctionTables(pipeline.path, result_path, schemas),
+        job_node_hash=node_hash.to_string(),
     )
-    node.job_name = pipeline_name
+    reader.job_name = pipeline_name
     return StoredFunctionResult(
         pipeline_name,
         pipeline.path,
@@ -268,10 +264,11 @@ def _entry(
         name,
         int(major[1:]),
         type_id,
+        node_content_hash,
         node_hash,
         schemas,
         count,
-        node,
+        reader,
     )
 
 
@@ -328,32 +325,47 @@ def _list_function_paths(
     return pipelines, results
 
 
+def _stored_hash(raw: object) -> ContentHash:
+    """Read a labelled hash stored as a value, refusing anything else."""
+    if not isinstance(raw, bytes):
+        raise InputValidationError("Expected a binary node hash.")
+    value = ContentHash.from_prefixed_digest(raw)
+    if not value.method or not value.digest:
+        raise InputValidationError("Invalid node hash.")
+    return value
+
+
 def _pipeline_records_by_node(
     table: pa.Table,
     instance_digest: str | None,
-) -> tuple[dict[ContentHash, set[bytes]], Counter[ContentHash]]:
-    """Group each persistent node's pipeline rows by the result IDs they name."""
-    by_node: dict[ContentHash, set[bytes]] = defaultdict(set)
-    counts: Counter[ContentHash] = Counter()
-    for raw_hash, result_id, ephemeral in zip(
+) -> tuple[dict[_StoredNodeKey, set[bytes]], Counter[_StoredNodeKey]]:
+    """Group each persistent node's pipeline rows by the result IDs they name.
+
+    A node is its content hash and its node hash (ITL-2237): one table holds the
+    rows of nodes bound to the same sources under other slot names.
+    """
+    by_node: dict[_StoredNodeKey, set[bytes]] = defaultdict(set)
+    counts: Counter[_StoredNodeKey] = Counter()
+    for raw_content_hash, raw_node_hash, result_id, ephemeral in zip(
         table[constants.NODE_CONTENT_HASH_COL].to_pylist(),
+        table[constants.NODE_HASH_COL].to_pylist(),
         table[constants.DATA_RECORD_ID].to_pylist(),
         table[constants.IS_EPHEMERAL_COL].to_pylist(),
         strict=True,
     ):
         if ephemeral:
             continue
-        if not isinstance(raw_hash, bytes) or not isinstance(result_id, bytes):
-            raise InputValidationError("Expected binary node hash and result ID.")
-        node_hash = ContentHash.from_prefixed_digest(raw_hash)
-        if not node_hash.method or not node_hash.digest or len(result_id) != 16:
-            raise InputValidationError("Invalid node hash or result ID.")
-        if instance_digest is not None and node_hash.to_hex() != instance_digest:
+        content_hash = _stored_hash(raw_content_hash)
+        node_hash = _stored_hash(raw_node_hash)
+        if not isinstance(result_id, bytes) or len(result_id) != 16:
+            raise InputValidationError("Invalid result ID.")
+        if instance_digest is not None and content_hash.to_hex() != instance_digest:
             raise InputValidationError(
                 "Row node hash disagrees with the path's instance."
             )
-        by_node[node_hash].add(result_id)
-        counts[node_hash] += 1
+        key = (content_hash, node_hash)
+        by_node[key].add(result_id)
+        counts[key] += 1
 
     return by_node, counts
 
@@ -447,7 +459,7 @@ def discover_function_results(
                 f"Cannot read stored pipeline table {'/'.join(pipeline_location)!r}: {exc}"
             ) from exc
         indexed_after_pipeline_read: set[_Path] = set()
-        for node_hash, result_ids in by_node.items():
+        for node, result_ids in by_node.items():
             matches = []
             for path, context_function in available:
                 current = result_tables.get(path)
@@ -462,9 +474,10 @@ def discover_function_results(
                     matches.append((path, context_function, current))
             if len(matches) != 1:
                 logger.warning(
-                    "Found %d result tables containing every result ID for node %s in %r. Expected one.",
+                    "Found %d result tables containing every result ID for node %s (node hash %s) in %r. Expected one.",
                     len(matches),
-                    node_hash,
+                    node[0],
+                    node[1],
                     "/".join(pipeline_location),
                 )
                 continue
@@ -500,10 +513,10 @@ def discover_function_results(
                 pipeline,
                 path,
                 (tags, data),
-                node_hash,
+                node,
                 folder or None,
                 context_function,
-                counts[node_hash],
+                counts[node],
             )
             entries.append(entry)
     return tuple(
@@ -515,6 +528,7 @@ def discover_function_results(
                 entry.function_major,
                 entry.function_type,
                 entry.node_content_hash.to_string(),
+                entry.node_hash.to_string(),
             ),
         )
     )

@@ -279,7 +279,7 @@ def evaluate(
     build(name, spiral_db(), n=7).save(saved)
     loaded = PipelineJob.load(saved, database=spiral_db())
     read = {
-        k: loaded.nodes[k].as_source().as_table().num_rows
+        k: loaded.nodes[k].stored_source().as_table().num_rows
         for k in ("combine", "select")
     }
     # The cached source is not rebuilt on load: bind its slot, so the load-only run

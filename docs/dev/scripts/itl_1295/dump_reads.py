@@ -19,7 +19,7 @@ in-memory ephemeral database:
   database (cross-session miss: ``EmptyData`` rows).
 
 Reads: ``_fetch_joined_records()`` (table, ephemeral-miss rows), ``get_all_records()``
-with every column, ``as_source().as_table()`` with every column, and the tags and data
+with every column, ``stored_source().as_table()`` with every column, and the tags and data
 of ``_load_cached_entries()`` as Arrow tables.
 """
 
@@ -37,7 +37,6 @@ from orcapod.contexts import get_default_context
 from orcapod.core.sources import ArrowTableSource
 from orcapod.databases import InMemoryArrowDatabase
 from orcapod.pipeline import SyncPipelineOrchestrator
-from orcapod.types import NodeConfig
 
 CTX = get_default_context()
 
@@ -80,10 +79,9 @@ def source(rows: list[int]) -> ArrowTableSource:
 def build(db: Any, rows: list[int], ephemeral: Any | None) -> PipelineJob:
     job = PipelineJob(name="itl1295dump", database=db)
     with job:
-        two_outputs.pod(source(rows), label="node")
+        two_outputs.pod(source(rows), label="node", ephemeral=ephemeral is not None)
     if ephemeral is not None:
         job.set_ephemeral_database(ephemeral)
-        job.apply_node_config(NodeConfig(is_result_ephemeral=True))
     return job
 
 
@@ -140,7 +138,7 @@ def reads(job: PipelineJob) -> dict[str, Any]:
             for k, v in fetched.empty_taginfo_rows.items()
         },
         "get_all_records": plain(node.get_all_records(all_info=True)),
-        "as_source": plain(node.as_source().as_table(all_info=True)),
+        "stored_source": plain(node.stored_source().as_table(all_info=True)),
         "loaded": tags,
     }
 

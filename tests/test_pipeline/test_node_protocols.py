@@ -78,8 +78,6 @@ class TestSourceNodeProtocol:
 
 class TestFunctionNodeProtocol:
     def test_requires_execute_and_async_execute(self):
-        from orcapod.types import NodeConfig
-
         class GoodFunction(_NodeIdentities):
             node_type = "function"
 
@@ -92,12 +90,8 @@ class TestFunctionNodeProtocol:
                 return ()
 
             @property
-            def node_config(self):
-                return NodeConfig()
-
-            @node_config.setter
-            def node_config(self, value):
-                pass
+            def ephemeral(self):
+                return False
 
             def execute(self, input_stream, *, observer=None):
                 return []
