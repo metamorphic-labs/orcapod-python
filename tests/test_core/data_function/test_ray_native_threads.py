@@ -25,8 +25,11 @@ def test_ray_worker_sees_the_executor_thread_limit(
     """Both calls apply the limit at worker startup in an existing Ray session."""
     pytest.importorskip("ray")
     import ray
+    from ray._private import ray_constants
 
-    monkeypatch.setenv("RAY_ENABLE_UV_RUN_RUNTIME_ENV", "0")
+    # Ray reads the opt-out at import time. Disable uv propagation just for this
+    # cluster so workers use the test venv and do not rebuild a copy without .git.
+    monkeypatch.setattr(ray_constants, "RAY_ENABLE_UV_RUN_RUNTIME_ENV", False)
     monkeypatch.setenv("OPENBLAS_NUM_THREADS", "9")
     _ = ray.init(
         address="local",
