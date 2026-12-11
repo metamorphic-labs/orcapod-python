@@ -45,6 +45,7 @@ from orcapod.core.sources import ArrowTableSource
 from orcapod.databases import InMemoryArrowDatabase
 from orcapod.errors import InconsistentSourceError, SourceSpecMismatchError
 from orcapod.sources import CSVSource
+from orcapod.system_constants import OPERATOR_DB_SCHEMA_VERSION
 from orcapod.types import CacheMode
 from tests.test_pipeline.interrupted_jobs import (
     assert_no_lock_left_held,
@@ -1044,7 +1045,11 @@ def _logs_and_computes(job: PipelineJob, database: InMemoryArrowDatabase) -> Non
     """Both operators log to the job's database; every step has its rows."""
     for label in OPERATORS:
         assert job.nodes[label].cache_mode == CacheMode.LOG, label  # pyright: ignore[reportAttributeAccessIssue]  # an operator node
-    logged = [path for path in database.list_table_paths() if path[-1] == "odb_v3"]
+    logged = [
+        path
+        for path in database.list_table_paths()
+        if path[-1] == OPERATOR_DB_SCHEMA_VERSION
+    ]
     assert len(logged) == len(OPERATORS)
     for label, (_, column) in PENDING.items():
         table = job.nodes[label].as_table()

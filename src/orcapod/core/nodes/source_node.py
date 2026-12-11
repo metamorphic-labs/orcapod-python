@@ -2911,6 +2911,7 @@ class SourceJobNode(RefusesWhenJobMarked, ProvenanceMethods, SourceNodeBase):
             The stream for the join and the node's own output, or ``None`` (nothing
             read, no observer event): the caller executes the node as before.
         """
+        self._refuse_if_job_marked("run")
         from orcapod.core.operators.static_output_pod import (
             RowBuiltFormUnavailable,
             StaticOutputOperatorPod,
@@ -2981,6 +2982,7 @@ class SourceJobNode(RefusesWhenJobMarked, ProvenanceMethods, SourceNodeBase):
             columns: The key columns, in the order of each tuple's values.
             rows: The key tuples.
         """
+        self._refuse_if_job_marked("read a node of")
         from orcapod.core.operators.static_output_pod import at_edge
         from orcapod.core.output_bindings import capture_output_bindings
         from orcapod.core.streams.arrow_table_stream import ArrowTableStream, WholeRead
