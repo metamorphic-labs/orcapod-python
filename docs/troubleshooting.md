@@ -186,6 +186,24 @@ for that pod. See [Limiting in-flight calls](concepts/function-pods.md#limiting-
 **Fix.** `PipelineJob(name=..., database=InMemoryArrowDatabase())`, or
 `job.bind(database=...)` before `run()`.
 
+### `RuntimeError: Cannot run job '...': it was interrupted while ..., so its graph, bindings or databases may be partly changed.`
+
+**Cause.** An operation that changes the job (`job.bind(...)`, `job.compile()` or the
+compile on leaving a `with job:` block, a slot's `bound_source` setter,
+`set_ephemeral_database` on the job or one of its function nodes, `add_from_template`,
+recording a step) was stopped midway, by a
+`KeyboardInterrupt` or another exception. The job may be partly changed, so it refuses
+every operation: binds, compiles, recording, runs of every kind, `save()` and
+`publish()`. Reading its slots or nodes is refused the same way (`Cannot read a node of
+job ...`), also from another job whose source is one of its nodes' `as_source()`, and so
+are a node's own settings and attachments (`Cannot change a node of job ...`) and every
+other public method of the job or its nodes, except the ones that read no data and change
+nothing (schemas, keys, labels, identity hashes, `is_runnable`). A call refused by its own
+checks changes nothing and leaves the job usable.
+
+**Fix.** Rebuild the job: `PipelineJob.load(...)` from its saved file, or run the script
+that built it again. Stored results are unaffected, so the rebuilt job reuses them.
+
 ### `RowFailuresWarning: N of M rows failed in node '...' (first error: ...)`
 
 **Cause.** A function raised for some rows. By default a job skips a failing row and carries
@@ -276,6 +294,26 @@ old results are returned.
 **Fix.** Bump the major version: `@function_pod(output_keys="x", version="v1.0")`. The
 default is `"v0.0"`, and a minor bump (`"v0.1"`) is not enough. Renaming the function also
 works. See the tutorial, [Part 6](tutorial/06-reruns-and-caching.md).
+
+### Numeric pods slow down when run in parallel
+
+A numerical library can use multiple native threads for one pod invocation. When many
+invocations run together, those threads can compete for the same CPUs. For pods that use
+OpenBLAS or MKL on Ray workers, pass `RayExecutor(native_threads_per_worker=1)` as the
+function pod's `executor`. Use a positive integer to adjust the per-worker limit.
+`num_cpus` continues to control Ray's scheduling request independently.
+
+The setting supplies `OMP_NUM_THREADS`, `OPENBLAS_NUM_THREADS`, `MKL_NUM_THREADS`,
+`BLIS_NUM_THREADS`, `VECLIB_MAXIMUM_THREADS`, and `NUMEXPR_NUM_THREADS` to the Ray workers
+when they start. It overrides those names for this executor's tasks and preserves other
+settings from the Ray job's runtime environment. It also works when Ray is already
+initialized. With the default of `None`, Ray uses its usual environment.
+
+Local pods and the async orchestrator's thread pool share the driver's native thread
+pools. Set the variables for the libraries you use before launching the driver. For
+example, to set a limit of one thread for OpenMP, OpenBLAS, and MKL, run
+`OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 uv run python my_pipeline.py`.
+To reduce how many calls an async pod starts at once, set `PodConfig(max_concurrency=2)`.
 
 ### A job with `RayExecutor` hangs and its tasks never start
 

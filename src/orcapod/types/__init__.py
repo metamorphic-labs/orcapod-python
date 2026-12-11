@@ -35,6 +35,8 @@ from typing_extensions import override
 from orcapod.types.condition import ColumnRef as ColumnRef
 from orcapod.types.condition import Condition as Condition
 from orcapod.types.condition import col as col
+from orcapod.types.condition import cols as cols
+from orcapod.types.condition import ColumnsRef as ColumnsRef
 
 # Re-exported: what ``stream.explain()`` returns (ITL-1402).
 from orcapod.types.explanation import Explanation as Explanation
@@ -58,6 +60,7 @@ __all__ = [
     "ColumnConfig",
     "ColumnInfo",
     "ColumnRef",
+    "ColumnsRef",
     "Condition",
     "ContentHash",
     "Cursor",
@@ -83,6 +86,7 @@ __all__ = [
     "Trace",
     "TraceStep",
     "col",
+    "cols",
 ]
 
 logger = logging.getLogger(__name__)

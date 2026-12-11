@@ -36,6 +36,10 @@ from orcapod import contexts
 from orcapod.semantic_types.narrow_float_keys import (
     require_python_schema_without_narrow_float_keys,
 )
+from orcapod.core.nodes.marked_job_refusal import (
+    RefusesWhenJobMarked,
+    clean_up_after_refusal,
+)
 from orcapod.core.nodes.provenance_methods import ProvenanceMethods
 from orcapod.config import OrcapodConfig
 from orcapod.core.base import (
@@ -86,6 +90,7 @@ from orcapod.protocols.core_protocols import DataProtocol, TagProtocol
 from orcapod.types import ColumnConfig, ContentHash, Schema
 from orcapod.utils import arrow_utils
 from orcapod.utils.arrow_utils import system_tag_column_names
+from orcapod.utils.marked_job_guard import JobMark, MarkableJobProtocol
 from orcapod.utils.schema_utils import (
     arrow_schema_identity,
     compute_schema_hash,
@@ -815,7 +820,7 @@ class SourceNodeBase(TraceableBase, IdentityChainsMixin, ABC):
         """Use the declared slot name and follow the binding to a concrete source."""
         if not walk.include_sources:
             return self.name, None
-        return self._binding_identity_leaf(walk, self._bound_stream())
+        return self._binding_identity_leaf(walk, self._inspected_binding())
 
     def _binding_identity_leaf(
         self, walk: IdentityWalkProtocol, bound: StreamProtocol | None
@@ -834,9 +839,17 @@ class SourceNodeBase(TraceableBase, IdentityChainsMixin, ABC):
         """The concrete stream bound to this slot; a declaration has none."""
         return None
 
+    def _inspected_binding(self) -> "StreamProtocol | None":
+        """The bound stream as an inspection member reads it; a declaration has none.
+
+        Unlike ``_bound_stream`` it refuses nothing on a marked job: it reads the
+        binding, a declared fact, and calls no public member (ITL-2210).
+        """
+        return None
+
     def _schema_binding(self) -> _SourceBinding:
         """Return the binding used for schema and Python identity reads."""
-        return self._bound_stream(), None
+        return self._inspected_binding(), None
 
     def content_hash(self, hasher=None) -> ContentHash:
         """Return the identity of the declared schema with the slot's live binding."""
@@ -990,6 +1003,7 @@ class SourceNodeBase(TraceableBase, IdentityChainsMixin, ABC):
         Returns:
             An ``Explanation``; for a slot with no source bound, that it has none.
         """
+        self._refuse_if_job_marked("read a node of")
         from orcapod.core.streams.explain import explain
 
         return explain(self)
@@ -1014,6 +1028,7 @@ class SourceNodeBase(TraceableBase, IdentityChainsMixin, ABC):
 
     @upstreams.setter
     def upstreams(self, value: "tuple[StreamProtocol, ...]") -> None:
+        self._refuse_if_job_marked("change a node of")
         if len(value) != 0:
             raise ValueError("SourceNode upstreams must be empty")
 
@@ -1103,6 +1118,7 @@ class SourceNodeBase(TraceableBase, IdentityChainsMixin, ABC):
                 the declared one does not accept, or the source's system-tag columns
                 are not exactly one source-id and one record-id column.
         """
+        self._refuse_if_job_marked("read a node of")
         _ = self._fit(source)
 
     def _fit(self, source: "StreamProtocol") -> tuple[Schema, Schema, frozenset[str]]:
@@ -1397,6 +1413,7 @@ class SourceNodeBase(TraceableBase, IdentityChainsMixin, ABC):
         Returns:
             The input channel.
         """
+        self._refuse_if_job_marked("read a node of")
         return InputChannel(self, _ExecuteOutputFeed(self))
 
     async def async_iter_data(self):
@@ -1478,6 +1495,7 @@ class SourceNodeBase(TraceableBase, IdentityChainsMixin, ABC):
         Raises:
             UnboundSourceError: When no concrete data is available.
         """
+        self._refuse_if_job_marked("run")
         from orcapod.core.output_bindings import capture_output_bindings
 
         bindings = capture_output_bindings(self)
@@ -1604,6 +1622,12 @@ class SourceNodeBase(TraceableBase, IdentityChainsMixin, ABC):
         Raises:
             UnboundSourceError: When no concrete data is available.
         """
+        try:
+            self._refuse_if_job_marked("run")
+        except BaseException as error:
+            # The output is closed, so no reader waits on a refused run (ITL-2210).
+            await clean_up_after_refusal(error, lambda: output.close())
+            raise
         from orcapod.core.operators.static_output_pod import rows_on_read_of
         from orcapod.core.output_bindings import capture_output_bindings
 
@@ -1662,6 +1686,7 @@ class SourceNodeBase(TraceableBase, IdentityChainsMixin, ABC):
         Returns:
             The describing stream: this node, or its narrowed output.
         """
+        self._refuse_if_job_marked("read a node of")
         from orcapod.core.operators.static_output_pod import StaticOutputOperatorPod
 
         if read_columns is None:
@@ -1809,6 +1834,17 @@ class SourceNodeBase(TraceableBase, IdentityChainsMixin, ABC):
         Raises:
             UnboundSourceError: When no concrete data is available.
         """
+        try:
+            self._refuse_if_job_marked("run")
+        except BaseException as error:
+            # The unsent snapshot streams close and the output fails, so no reader
+            # waits on a refused run (ITL-2210).
+            await clean_up_after_refusal(
+                error,
+                lambda: _close_unsent(snapshot_streams),
+                lambda failed=error: output.fail(failed),
+            )
+            raise
         from orcapod.core.operators.static_output_pod import (
             BatchStreams,
             rows_on_read,
@@ -2104,7 +2140,7 @@ def prospective_source_bindings(
         _prospective_bindings.reset(token)
 
 
-class SourceJobNode(ProvenanceMethods, SourceNodeBase):
+class SourceJobNode(RefusesWhenJobMarked, ProvenanceMethods, SourceNodeBase):
     """Execution-ready source node wrapping an optional concrete stream.
 
     Used inside ``PipelineJob._persistent_node_map``.  The ``_concrete``
@@ -2204,6 +2240,14 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
         self._binding_generation = 0
         self._declared_form: _DeclaredForm | None = None
         self._binding_owner: weakref.ReferenceType[PipelineJob] | None = None
+        # The job and operation that released this slot, while that operation's
+        # mark may still stand (``_owning_job``, ITL-2210).
+        self._retired_from: (
+            tuple[weakref.ReferenceType[PipelineJob], JobMark, int] | None
+        ) = None
+        # The mark of the job that owns this slot, kept with it: the slot refuses
+        # while that mark stands, also once the job is gone (ITL-2210).
+        self._owner_mark: JobMark | None = None
         self._slot_display_position: int | None = None
         # A read-only view's unbound slot keeps what its saved job-backed binding
         # records, so its stored results save the same dependencies (ITL-2072).
@@ -2240,6 +2284,7 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
             ValueError: If ``load_only`` and the bound stream computes or delivers
                 when read (``node_run.refuse_unloadable_inputs``).
         """
+        self._refuse_if_job_marked("run")
         from orcapod.pipeline.node_run import (
             check_sources,
             database_write_scope,
@@ -2251,9 +2296,10 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
             require_live_source_bindings,
         )
 
+        # A job an interrupted operation marked refuses first (ITL-2210).
+        refuse_interrupted_job_install(self)
         require_live_source_bindings([self])
         require_consistent_sources([(f"node {self.label!r}", self)])
-        refuse_interrupted_job_install(self)
         # A cached source writes its cache when checked or read: its store's writer
         # scope is held for the run.
         with database_write_scope([self], load_only=load_only):
@@ -2287,9 +2333,11 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
             InconsistentSourceError: If the replacement introduces conflicting sources.
             SourceSpecMismatchError: If *value* does not fit the declared schema or
                 depends on a bindable source slot or on this job's own node (ITL-1559).
-            RuntimeError: If an interrupted compile replaced this slot and no
-                compile has completed since to release it (ITL-2206).
+            RuntimeError: If an operation that changes the slot's job was
+                interrupted (ITL-2210), a compile that replaced this slot among them
+                (ITL-2206).
         """
+        self._refuse_if_job_marked("change a slot binding of")
         from orcapod.pipeline.source_consistency import (
             require_live_source_bindings,
         )
@@ -2310,17 +2358,74 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
     def _set_binding_owner(self, owner: PipelineJob | None) -> None:
         """Route changes to a job while this is one of its active slots."""
         self._binding_owner = weakref.ref(owner) if owner is not None else None
+        self._owner_mark = owner._mark if owner is not None else None  # pyright: ignore[reportPrivateUsage]  # the job's one mark
+        self._retired_from = None
+
+    def _owning_job(self) -> MarkableJobProtocol | None:
+        """What refuses this slot's uses: its job, the mark that retired it, or ``None``.
+
+        The job it belongs to; or, for a slot an operation of a job replaced, that
+        job while the mark of that operation stands, or the mark itself once the
+        job is gone, so the slot still refuses (ITL-2210).
+        """
+        owner = self._get_binding_owner()
+        if owner is not None:
+            return owner
+        if self._retired_from is not None:
+            job_ref, mark, episode = self._retired_from
+            if not mark.stands(episode):
+                return None
+            job = job_ref()
+            return job if job is not None else mark
+        if self._owner_mark is not None and self._owner_mark.stands():
+            return self._owner_mark  # the owning job is gone, marked
+        return None
+
+    def _retire_from(self, job: PipelineJob, mark: JobMark) -> None:
+        """Release this slot from ``job``, whose operation of ``mark`` replaced it.
+
+        The slot belongs to no job afterwards; it keeps the job's refusals while
+        that operation's mark stands, holding the mark, not the job (ITL-2210).
+
+        Args:
+            job: The job releasing the slot.
+            mark: The job's mark, while the replacing operation runs.
+        """
+        self._retired_from = (weakref.ref(job), mark, mark.episode)
+        self._binding_owner = None
+        self._owner_mark = None
 
     def _get_binding_owner(self) -> PipelineJob | None:
         """Return the job that owns this active slot, if any."""
         return self._binding_owner() if self._binding_owner is not None else None
 
     def _bound_stream(self) -> StreamProtocol | None:
-        """Resolve the live binding before reading it, even if its rows are cached."""
+        """Resolve the live binding before reading it, even if its rows are cached.
+
+        A slot of a job an interruption marked refuses before it says it is
+        unbound: binding it again is refused too (ITL-2210).
+        """
+        from orcapod.pipeline.source_consistency import (
+            refuse_use_of_interrupted_job,
+            require_live_source_bindings,
+        )
+
+        refuse_use_of_interrupted_job(self, "read a node of")
+        if self._bound_source is not None:
+            require_live_source_bindings((self,))
+        return self._bound_source
+
+    def _inspected_binding(self) -> StreamProtocol | None:
+        """Check the live binding as an inspection does and return it (ITL-2210).
+
+        The walk reads the declared structure of a marked job instead of refusing
+        it (``require_live_source_bindings(..., inspecting=True)``); every public
+        member reached otherwise refuses as anywhere.
+        """
         from orcapod.pipeline.source_consistency import require_live_source_bindings
 
         if self._bound_source is not None:
-            require_live_source_bindings((self,))
+            require_live_source_bindings((self,), inspecting=True)
         return self._bound_source
 
     def _schema_binding(self) -> _SourceBinding:
@@ -2328,7 +2433,7 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
         bindings = _prospective_bindings.get()
         if bindings is not None and (binding := bindings.get(id(self))) is not None:
             return binding
-        return self._bound_stream(), self._declared_form
+        return self._inspected_binding(), self._declared_form
 
     def _bind(self, value: StreamProtocol | None) -> None:
         """Check and install a binding once its independence from slots is checked.
@@ -2386,7 +2491,7 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
         source object and bind it, or clear the dependent nodes.
         """
         own = self._modified_time
-        source = self._bound_stream()
+        source = self._inspected_binding()
         if source is None:
             return own
         bound = source.last_modified
@@ -2532,6 +2637,11 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
         track_binding_dependency(self)
         source, _ = self._schema_binding()
         if source is not None:
+            from orcapod.core.sources.cached_source import wraps_polling_source
+
+            if wraps_polling_source(source):
+                # Its identity calls user code: a marked job refuses (ITL-2210).
+                self._refuse_if_job_marked("read a node of")
             return source.identity_structure()
         return super().identity_structure()
 
@@ -2543,7 +2653,7 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
         and an unbound slot answer with the slot's own keys: their description reports
         its types undeclared (``arrow_types_declared``).
         """
-        source = self._bound_stream()
+        source = self._inspected_binding()
         if source is None or self._declared_form is not None:
             return self.keys()
         table = typed_zero_row_input(source)
@@ -2738,6 +2848,7 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
         node's data context, a pinned version) and where its
         ``snapshot_batch_streams`` answers ``None``.
         """
+        self._refuse_if_job_marked("read a node of")
         return self._snapshot_batch_streams()
 
     def _snapshot_batch_streams(self) -> Iterator[StreamProtocol] | None:
@@ -2825,6 +2936,7 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
         Raises:
             UnboundSourceError: When no concrete source is attached.
         """
+        self._refuse_if_job_marked("read a node of")
         source = self._bound_stream()
         if source is None:
             raise UnboundSourceError(
@@ -2847,8 +2959,12 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
         context is entered for each advance only, so it never leaks to the caller
         between rows. Closing this iterator closes *rows* (in the slot's context),
         so a source that keeps its iterator still runs its cleanup.
+
+        Its first advance checks the job again: an iterator taken before an
+        interruption marked the job refuses then, and reads nothing (ITL-2210).
         """
         try:
+            self._refuse_if_job_marked("read a node of")
             while True:
                 with self._stored_source_read():
                     try:
@@ -2915,6 +3031,7 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
 
         A narrower bound source's rows are shown as rows of the declared schema.
         """
+        self._refuse_if_job_marked("read a node of")
         source = self._bound_stream()
         if source is None:
             check_head_size(n)
@@ -2969,6 +3086,7 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
         Raises:
             UnboundSourceError: When no concrete source is attached.
         """
+        self._refuse_if_job_marked("read a node of")
         source = self._bound_stream()
         if source is None:
             raise UnboundSourceError(
@@ -3013,6 +3131,11 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
         if source is None or form is not None:
             # Unbound, or bound to a narrower source given as the declared schema.
             return super().output_schema(columns=columns, all_info=all_info)
+        # An inspection does no I/O: on a marked job, a schema the source learns
+        # by reading (a polling source not yet polled) is refused (ITL-2210).
+        config = ColumnConfig.handle_config(columns, all_info=all_info)
+        if schema_requires_io(source, config):
+            self._refuse_if_job_marked("read a node of")
         return source.output_schema(columns=columns, all_info=all_info)
 
     def as_table(
@@ -3033,6 +3156,7 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
         Raises:
             UnboundSourceError: When no concrete source is attached.
         """
+        self._refuse_if_job_marked("read a node of")
         source = self._bound_stream()
         if source is None:
             raise UnboundSourceError(
@@ -3186,6 +3310,7 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
         Returns:
             A new ``SourceNode`` with the same name and schemas.
         """
+        self._refuse_if_job_marked("read a node of")
         node = SourceNode(
             name=self._name,
             tag_schema=self._tag_schema,

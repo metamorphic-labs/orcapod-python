@@ -55,6 +55,7 @@ from orcapod.core.output_bindings import (
     capture_output_bindings,
     require_current_bindings,
     require_current_outputs,
+    require_unmarked_jobs,
     identity_lock,
 )
 from orcapod.core.streams.arrow_table_stream import (
@@ -2157,6 +2158,9 @@ class DynamicPodStream(StreamBase):
             self._kept_bindings = bindings
             self._cached_time = datetime.now(timezone.utc)
             self._kept_states = kept_states
+        else:
+            # A kept result reads no slot again: its job's mark is checked here.
+            require_unmarked_jobs(self._kept_bindings)
 
     def as_table(
         self,
@@ -2213,6 +2217,7 @@ class DynamicPodStream(StreamBase):
         had_result = self._cached_stream is not None
         self._update_cache_status()
         if self._cached_stream is not None and self._cached_time is not None:
+            require_unmarked_jobs(self._kept_bindings)
             view = head_of(
                 self._cached_stream.head(n, columns=config), self, origin="computed"
             )

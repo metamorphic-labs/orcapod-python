@@ -438,9 +438,9 @@ class PipelineRepository:
                 response that suggests missing write access.
             ValueError: If the name is empty, the database discards records,
                 or the job cannot be saved.
-            RuntimeError: If a bind that changes the job's databases, or a
-                compile, was interrupted and the job has not recovered (as
-                ``job.run`` refuses; ITL-2208); nothing is written then.
+            RuntimeError: If an operation that changes the job was interrupted
+                (as ``job.run`` refuses; ITL-2208, ITL-2210); nothing is written
+                then.
         """
         publication = self._publish(job, name, author, description)
         # The job records what it was last published as (ITL-2260). Kept in this
@@ -456,7 +456,7 @@ class PipelineRepository:
         description: str | None,
     ) -> PipelinePublication:
         """Publish a saved snapshot and return its publication (see ``publish``)."""
-        job._refuse_interrupted_install("publish")  # pyright: ignore[reportPrivateUsage]  # a marked job's graph may be partial (ITL-2208)
+        job._refuse_if_interrupted("publish")  # pyright: ignore[reportPrivateUsage]  # a marked job may be partly changed (ITL-2208, ITL-2210)
         name = _name_tuple(job.name if name is None else name)
         if not self._database.stores_records:
             raise ValueError("Publishing requires a database that stores records.")
