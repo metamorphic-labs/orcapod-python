@@ -814,6 +814,42 @@ class TestPlanUsesEveryCondition:
             zip(table["t"].to_pylist(), table["unit"].to_pylist(), strict=True)
         ) == [(3, 5), (9, 7)]
 
+    @pytest.mark.parametrize(
+        "fixed",
+        [
+            {"group": "A"},
+            col("group") == "A",
+            col("group").is_in(["A"]),
+        ],
+        ids=["where-keyword", "equality", "one-value-membership"],
+    )
+    @pytest.mark.parametrize("before", [True, False], ids=["before", "after"])
+    def test_a_fixed_leading_key_column_heads_the_prefix_of_the_tuples(
+        self, project, fixed, before
+    ):
+        """An equality (or a one-value membership) on the leading key column fixes it,
+        so the tuples over the next key columns give full point ranges (ITL-2259)."""
+        tuples = cols("t", "unit").is_in({(3, 5), (9, 7)})
+        source = _source("wide")
+        restricted = (
+            source.where(fixed).where(tuples)
+            if before
+            else source.where(tuples).where(fixed)
+        )
+        table = restricted.as_table()
+
+        scan = fake_spiral_sdk.scan_log[-1]
+        assert _point_ranges(scan) == [("A", 3, 5), ("A", 9, 7)]
+        assert scan.range_rows == 2
+        assert sorted(
+            zip(
+                table["group"].to_pylist(),
+                table["t"].to_pylist(),
+                table["unit"].to_pylist(),
+                strict=True,
+            )
+        ) == [("A", 3, 5), ("A", 9, 7)]
+
     def test_a_membership_on_the_next_key_column_gives_points(self, project):
         wanted = {("A", 5), ("B", 9)}
         table = (

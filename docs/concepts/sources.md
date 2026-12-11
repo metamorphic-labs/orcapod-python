@@ -1061,6 +1061,16 @@ print(Condition.of(day=day, started=started, recorded=recorded))
   A wide range can transfer many nonmatching rows. When a locally checked membership
   has no usable range or other pushed predicate, the source may scan the entire table.
   `max_rows` caps matching output rows. It does not cap the rows SpiralDB transfers.
+- **A restriction that plans no key range.** When nothing in the restriction fixes or
+  bounds the table's leading key column, SpiralDB has no key range to read: it scans the
+  whole table and filters it. Before such a read starts, the source checks SpiralDB's
+  estimate of the planned scan against `max_scan_bytes` (512 MiB by default, the
+  service's budget for one request) and raises `SpiralDBScanTooLargeError` (a
+  `SourceTooLargeError`) above it, naming the leading key column. Fix that column by an
+  equality or a one-value membership, or bound it by a range; pass
+  `max_scan_bytes=None` to the source for an intended full scan. When SpiralDB gives
+  no estimate, the read goes on with a `SpiralDBScanEstimateWarning`. A read with a key
+  range, an unrestricted read (`max_rows` governs it) and `head()` are not checked.
 - **Exact values.** An integer column takes a Python `int`, a float column takes a Python
   `float`, a date column takes a `datetime.date`, and a timestamp column takes a
   `datetime.datetime`. A float column without a logical type also takes a Python `int`.
