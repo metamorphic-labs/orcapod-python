@@ -25,6 +25,7 @@ from orcapod.databases.spiraldb_keyed import connector as connector_module
 from orcapod.pipeline.async_orchestrator import AsyncPipelineOrchestrator
 from orcapod.sources import SpiralDBTableSource
 from orcapod.types import Condition, col, cols
+from orcapod.types.condition import Term
 from tests.test_databases import fake_spiral_sdk
 
 _PROJECT = "tuple-sample"
@@ -116,6 +117,24 @@ def _point_ranges(scan: Any) -> list[tuple[Any, ...]]:
         assert key_range.start == key_range.end and key_range.start.inclusive
         points.append(tuple(v.value for v in key_range.start.values))
     return points
+
+
+def _pushed(scan: Any) -> dict[str, set[Any]]:
+    """Return the values each column's equalities take anywhere in the scan's filter
+    (an OR of equalities is a membership); ``{}`` without a filter."""
+    found: dict[str, set[Any]] = {}
+
+    def walk(predicate: Any) -> None:
+        for name, wanted, op in predicate.terms:
+            if op == "==":
+                found.setdefault(name, set()).add(wanted.value)
+        for left, right in predicate.disjunctions:
+            walk(left)
+            walk(right)
+
+    if scan.filter is not None:
+        walk(scan.filter)
+    return found
 
 
 class TestCondition:
@@ -337,7 +356,8 @@ class TestKeyPrefixAndRest:
         assert table.num_rows == len(wanted) * _TIMES
         scan = fake_spiral_sdk.scan_log[-1]
         assert _point_ranges(scan) == sorted({(g,) for g, _ in wanted})
-        assert scan.filter is None
+        # No range narrows the prefixes: the units the tuples allow are pushed too.
+        assert _pushed(scan) == {"unit": {u for _, u in wanted}}
 
     def test_one_range_per_distinct_prefix_on_the_longest_prefix(self, project):
         """Many tuples sharing a prefix give one range for it; a key column the
@@ -451,8 +471,9 @@ class TestPlan:
         print(f"\nfew tuples, one prefix: {seconds:.3f} s")
 
         assert _point_ranges(scan) == [("A",)]
-        assert scan.filter is None
-        assert scan.rows_read == _TIMES * 30
+        assert _pushed(scan) == {"unit": {5, 9}}
+        assert scan.range_rows == _TIMES * 30
+        assert scan.rows_read == 2 * _TIMES
         assert table.num_rows == 2 * _TIMES
 
     def test_many_tuples_on_one_prefix(self, project):
@@ -461,8 +482,8 @@ class TestPlan:
         print(f"\nmany tuples, one prefix: {seconds:.3f} s")
 
         assert _point_ranges(scan) == [("A",)]
-        assert scan.filter is None
-        assert scan.rows_read == _TIMES * 30
+        assert _pushed(scan) == {"unit": set(range(0, 30, 2))}
+        assert scan.rows_read == len(wanted) * _TIMES
         assert table.num_rows == len(wanted) * _TIMES
 
     def test_tuples_over_many_prefixes(self, project):
@@ -471,8 +492,10 @@ class TestPlan:
         print(f"\ntuples over many prefixes: {seconds:.3f} s")
 
         assert _point_ranges(scan) == [("A",), ("B",), ("C",), ("D",)]
-        assert scan.filter is None
-        assert scan.rows_read == 4 * _TIMES * 30
+        # A superset: each group's rows of every wanted unit pass the filter, and
+        # the exact match keeps one unit per group.
+        assert _pushed(scan) == {"unit": {1, 2, 3, 4}}
+        assert scan.rows_read == 4 * 4 * _TIMES
         assert table.num_rows == len(wanted) * _TIMES
 
     @pytest.mark.parametrize(
@@ -494,7 +517,12 @@ class TestPlan:
             ((("A", low), start_inclusive), (("A", high), end_inclusive)),
             ((("B", low), start_inclusive), (("B", high), end_inclusive)),
         ]
+        # The ranges alone select the window: a filter alone would select it too
+        # (rows_read), but not what the ranges cover (range_rows).
+        assert scan.range_rows == 2 * 10 * 30
         assert scan.rows_read == 2 * 10 * 30
+        # A narrowing range: nothing of the tuples is pushed beside it.
+        assert _pushed(scan) == {}
         assert sorted(
             zip(
                 table.column("group").to_pylist(),
@@ -725,3 +753,238 @@ class TestPhysicalResidual:
             json.loads(json.dumps(first.to_config()))
         )
         assert _payloads(loaded) == [10]
+
+
+def _ab_source(project: Any) -> SpiralDBTableSource:
+    rows = pa.table(
+        {
+            "a": ["A", "A", "B", "B"],
+            "b": pa.array([1, 2, 1, 2], pa.int64()),
+            "payload": pa.array([10, 20, 30, 40], pa.int64()),
+        }
+    )
+    return _write(project, "ab", rows, ["a", "b"])
+
+
+class TestPlanUsesEveryCondition:
+    """The plan takes every condition together, whatever their order (Codex P2
+    item 3)."""
+
+    def test_both_orders_give_the_narrowest_plan(self, project):
+        source = _ab_source(project)
+        first = cols("a", "payload").is_in([("A", 10), ("B", 40)])
+        second = cols("b", "a").is_in([(2, "B")])
+
+        for restricted in (
+            source.where(first, second),
+            source.where(second, first),
+            source.where(first).where(second),
+            source.where(second).where(first),
+        ):
+            assert _payloads(restricted) == [40]
+            scan = fake_spiral_sdk.scan_log[-1]
+            assert _point_ranges(scan) == [("B", 2)]
+            assert scan.rows_read == 1
+
+    @pytest.mark.parametrize("reverse", [False, True])
+    def test_a_membership_fills_a_prefix_gap_before_a_tuple(self, project, reverse):
+        conditions = [
+            col("group").is_in(["A"]),
+            cols("t", "unit").is_in({(3, 5), (9, 7)}),
+        ]
+        if reverse:
+            conditions.reverse()
+        table = _source("wide").where(*conditions).as_table()
+
+        scan = fake_spiral_sdk.scan_log[-1]
+        assert _point_ranges(scan) == [("A", 3, 5), ("A", 9, 7)]
+        assert scan.filter is None
+        assert sorted(
+            zip(table["t"].to_pylist(), table["unit"].to_pylist(), strict=True)
+        ) == [(3, 5), (9, 7)]
+
+    def test_a_membership_on_the_next_key_column_gives_points(self, project):
+        wanted = {("A", 5), ("B", 9)}
+        table = (
+            _source("wide")
+            .where(cols("group", "unit").is_in(wanted))
+            .where(col("t").is_in([1, 2, 30]), col("t") < 3)
+            .as_table()
+        )
+
+        scan = fake_spiral_sdk.scan_log[-1]
+        # t joins the prefix, and then the tuples fix unit: full key points.
+        assert _point_ranges(scan) == [
+            ("A", 1, 5),
+            ("A", 2, 5),
+            ("B", 1, 9),
+            ("B", 2, 9),
+        ]
+        assert scan.range_rows == 4
+        assert scan.filter is not None and _pushed(scan) == {}
+        assert sorted(
+            zip(
+                table["group"].to_pylist(),
+                table["t"].to_pylist(),
+                table["unit"].to_pylist(),
+                strict=True,
+            )
+        ) == sorted((g, t, u) for g, u in wanted for t in (1, 2))
+
+
+class _Recorded(connector_module._TupleCheck):  # pyright: ignore[reportPrivateUsage]  # the test is about it
+    made: list[tuple[str, ...]] = []
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        _Recorded.made.append(self.columns)
+
+
+class TestResidualColumns:
+    """The check after the read compares the rest of each tuple, and the prefix
+    columns only where the rest differs between the prefixes read (Codex P2 item
+    4)."""
+
+    @pytest.mark.parametrize(
+        ("wanted", "more", "compared"),
+        [
+            ({("A", 5), ("A", 9)}, {}, ("unit",)),
+            ({("A", 5), ("B", 5)}, {}, ("unit",)),
+            ({("A", 5), ("B", 9)}, {"group": "A"}, ("unit",)),
+            ({("A", 5), ("B", 9)}, {}, ("group", "unit")),
+        ],
+        ids=["one-prefix", "same-rest", "equality-leaves-one", "rest-differs"],
+    )
+    def test_what_is_compared(
+        self, project, monkeypatch: pytest.MonkeyPatch, wanted, more, compared
+    ):
+        monkeypatch.setattr(connector_module, "_TupleCheck", _Recorded)
+        _Recorded.made = []
+
+        table = (
+            _source("wide")
+            .where(cols("group", "unit").is_in(wanted), **more)
+            .as_table()
+        )
+
+        assert _Recorded.made == [compared]
+        expected = {(g, u) for g, u in wanted if more.get("group", g) == g}
+        assert sorted(
+            zip(table["group"].to_pylist(), table["unit"].to_pylist(), strict=True)
+        ) == sorted((g, u) for g, u in expected for _ in range(_TIMES))
+
+
+class TestFolding:
+    """Chained restrictions keep folding the tightest bounds (Codex P2 item 5)."""
+
+    @pytest.mark.parametrize(
+        ("bounds", "low", "high"),
+        [
+            ((col("t") > 0, col("t") >= 0), ((0,), False), None),
+            ((col("t") >= 0, col("t") > 0), ((0,), False), None),
+            (
+                (col("t") >= 5, col("t") >= 10, col("t") < 20, col("t") <= 30),
+                ((10,), True),
+                ((20,), False),
+            ),
+            ((col("t") <= 19, col("t") < 19), None, ((19,), False)),
+        ],
+        ids=["redundant-lower", "redundant-lower-reversed", "two-each-side", "upper"],
+    )
+    def test_tightest_bounds_fold(self, project, bounds, low, high):
+        wanted = {("A", 5), ("B", 9)}
+        restricted = _source("wide").where(cols("group", "unit").is_in(wanted))
+        for bound in bounds:
+            restricted = restricted.where(bound)
+        table = restricted.as_table()
+
+        scan = fake_spiral_sdk.scan_log[-1]
+        expected = []
+        for group in ("A", "B"):
+            start = (((group, *low[0]), low[1])) if low else (((group,), True))
+            end = (((group, *high[0]), high[1])) if high else (((group,), True))
+            expected.append((start, end))
+        assert _ranges(scan) == expected
+        times = [t for t in range(_TIMES) if all(_holds(b, t) for b in bounds)]
+        assert scan.range_rows == 2 * len(times) * 30
+        assert sorted(
+            zip(table["group"].to_pylist(), table["t"].to_pylist(), strict=True)
+        ) == sorted((g, t) for g, _ in wanted for t in times)
+
+
+def _holds(bound: Condition, value: int) -> bool:
+    (term,) = bound.root.children
+    assert isinstance(term, Term)
+    limit = cast("int", term.value)
+    return {
+        "<": value < limit,
+        "<=": value <= limit,
+        ">": value > limit,
+        ">=": value >= limit,
+    }[term.operator]
+
+
+def test_a_projection_scans_a_data_only_tuple_column(project):
+    """A tuple column that is no key and not asked for is scanned for the check, then
+    dropped (Codex P3 item 6)."""
+    restricted = _source("wide").where(
+        cols("group", "extra").is_in({("A", "x5"), ("A", "x36")})
+    )
+
+    fake_spiral_sdk.count_log.clear()
+    table = restricted.projected_table(["value"])
+
+    scan = fake_spiral_sdk.count_log[-1]
+    assert scan.columns is not None and "extra" in scan.columns
+    assert table is not None
+    assert "extra" not in table.column_names
+    assert table["value"].to_pylist() == [5, 36]
+
+
+_LAYOUTS = {
+    "key-first": ["group", "unit", "score", "label"],
+    "key-last": ["label", "score", "unit", "group"],
+}
+
+
+@pytest.mark.parametrize("layout", sorted(_LAYOUTS))
+@pytest.mark.parametrize("role", ["tags", "data-tags", "data"])
+@pytest.mark.parametrize(
+    "reverse", [False, True], ids=["tag-order", "tag-order-reversed"]
+)
+def test_residual_matching_in_every_role_layout_and_path(
+    project, layout, role, reverse
+):
+    """Several items: the tuple columns as tags, data-tags or data, two table
+    layouts, both tag orders, sync and async (Codex P3 item 6)."""
+    rows = _pairs_table().select(_LAYOUTS[layout])
+    name = f"pairs_{layout.replace('-', '_')}"
+    project.create_table(
+        f"default.{name}",
+        key_schema=pa.schema([("group", pa.string()), ("unit", pa.int64())]),
+    ).write(rows)
+    tags = ["unit"] if role == "data" else ["group", "label"]
+    if reverse:
+        tags.reverse()
+    source = SpiralDBTableSource(
+        _PROJECT,
+        name,
+        tag_columns=tags,
+        record_id_columns=["group", "unit"],
+        tag_only_columns=role != "data-tags",
+    )
+    # The rest (label) differs between the two groups: compared with the group.
+    restricted = source.where(
+        cols("label", "group").is_in({("A5", "A"), ("B12", "B"), ("B5", "A")})
+    )
+
+    def pair(tag: Any, data: Any) -> tuple[Any, Any]:
+        row = {**tag.as_dict(), **data.as_dict()}
+        return row["group"], row["unit"]
+
+    async def collect() -> list[tuple[Any, Any]]:
+        return [pair(tag, data) async for tag, data in restricted.async_iter_data()]
+
+    sync = [pair(tag, data) for tag, data in restricted.iter_data()]
+    assert sorted(sync) == [("A", 5), ("B", 12)]
+    assert sorted(asyncio.run(collect())) == sorted(sync)

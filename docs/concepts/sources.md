@@ -876,8 +876,11 @@ together, exactly to a set of tuples:
 
 <!-- docs-test: skip -->
 ```python
+from orcapod.sources import SpiralDBTableSource
 from orcapod.types import cols
 
+# A keyed table with the columns probe, timestamp, unit_id and spike_count.
+units = SpiralDBTableSource("my-project-123456", "unit_activity", dataset="my_dataset")
 wanted = units.where(cols("probe", "unit_id").is_in({("A", 5), ("A", 9), ("B", 12)}))
 ```
 
@@ -887,13 +890,16 @@ is the same restriction. Each value follows the rules of `col(c).is_in` (exactly
 column's type, never `None`, no `-0.0` or NaN); an empty set or a tuple of another length is
 refused. It combines with every other condition of `where`, in one call or across chained
 calls: `col("unit_id").is_in([5, 12])` after it keeps `("A", 5)` and `("B", 12)`. SpiralDB
-reads one point range per tuple over the leading key columns the tuples (and equalities) fix:
-with key `(probe, unit_id)` exactly the wanted keys are read. With key
-`(probe, timestamp, unit_id)` only `probe` is a key prefix: SpiralDB reads the rows of the
-wanted probes, and the whole tuple is still matched exactly after the read, before any
-`limit`. Tuples that share a prefix share one range. A range on the key column right after
-the prefix (`col("timestamp") >= start`, `< stop`) narrows each tuple's range too, so only
-that window of each wanted probe is read. Only `SpiralDBTableSource.where`
+reads one point range per tuple over the leading key columns the conditions fix together
+(tuples, equalities and memberships, in whatever order `where` was given them): with key
+`(probe, unit_id)` exactly the wanted keys are read. With key
+`(probe, timestamp, unit_id)` only `probe` is a key prefix. Tuples that share a prefix share
+one range. A range on the key column right after the prefix (`col("timestamp") >= start`,
+`< stop`; with several bounds, the tightest) narrows each tuple's range too, so only that
+window of each wanted probe is read. Without such a range SpiralDB also filters on the
+values each column outside the prefix may hold (`unit_id` in `{5, 9, 12}`), so only those
+rows are transferred. Either way the whole tuple is matched exactly after the read, on the
+values as stored (dates and timestamps by their stored counts), before any `limit`. Only `SpiralDBTableSource.where`
 takes this form; `filter` refuses it. Conditions
 joined by `|` are not taken (a follow-up may add them).
 

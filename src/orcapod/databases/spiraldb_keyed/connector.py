@@ -1083,16 +1083,27 @@ class _TupleCheck:
         columns: The columns compared, in the order coded.
     """
 
-    def __init__(self, columns: Sequence[str], values: Sequence[pa.Array[Any]]) -> None:
+    def __init__(
+        self,
+        columns: Sequence[str],
+        values: Sequence[pa.Array[Any]],
+        superset: Mapping[str, Sequence[Any]] | None = None,
+    ) -> None:
         """Prepare the wanted codes.
 
         Args:
             columns: The columns compared.
             values: Each column's wanted values in their physical form
                 (``_membership_values``), aligned by wanted tuple.
+            superset: For a column outside the key prefix, the SDK literals of every
+                value the tuples allow there, which a scan may push as a membership
+                that admits a superset of the rows (``_TuplePlan.push_superset``).
         """
         compute: Any = pc
         self.columns = tuple(columns)
+        self.superset: dict[str, list[Any]] = {
+            column: list(literals) for column, literals in (superset or {}).items()
+        }
         self._distinct: list[pa.Array[Any]] = []
         self._stages: list[pa.Array[Any]] = []
         code: Any = None
@@ -1143,11 +1154,16 @@ class _TuplePlan(NamedTuple):
         ranges: The key ranges (empty when no row can match), or ``None`` for none.
         handled: The single-column memberships the ranges enforce exactly.
         checks: What remains of each tuple membership, compared after the read.
+        push_superset: Whether the scan's filter takes, beside the ranges, each
+            check's ``superset`` (a membership per column outside the prefix):
+            when no range on a key column after the prefix narrows the read, so the
+            ranges read every row of each prefix. The exact check still follows.
     """
 
     ranges: list[sp.KeyRange] | None
     handled: set[str]
     checks: list[_TupleCheck]
+    push_superset: bool
 
 
 def _tightest(
@@ -1319,9 +1335,10 @@ def _plan_tuples(
 
     if not prefix:
         ranges, handled = _scan_key_ranges(terms, key_columns, schema)
+        narrowed = ranges is not None
     else:
         handled = {column for column in prefix if column in memberships}
-        ranges = _prefix_ranges(
+        ranges, narrowed = _prefix_ranges(
             points, literal_of, prefix, key_columns, kinds, single, options, compares
         )
     checks: list[_TupleCheck] = []
@@ -1329,7 +1346,7 @@ def _plan_tuples(
         check = _residual_check(scan_tuple, prefix, points, kinds)
         if check is not None:
             checks.append(check)
-    return _TuplePlan(ranges, handled, checks)
+    return _TuplePlan(ranges, handled, checks, push_superset=not narrowed)
 
 
 def _prefix_ranges(
@@ -1341,9 +1358,10 @@ def _prefix_ranges(
     single: Callable[[str], tuple[dict[Any, Any] | None, dict[Any, Any]]],
     options: Callable[..., Any],
     compares: Mapping[str, Sequence[_ScanTerm]],
-) -> list[sp.KeyRange]:
+) -> tuple[list[sp.KeyRange], bool]:
     """Return one key range per prefix point, in key order, each narrowed by the
-    tightest bounds on the next key column (``_plan_tuples``)."""
+    tightest bounds on the next key column (``_plan_tuples``), and whether any range
+    is so narrowed."""
     following = key_columns[len(prefix)] if len(key_columns) > len(prefix) else None
     values: Callable[[tuple[Any, ...]], set[Any] | None] | None = None
     known: dict[Any, Any] = {}
@@ -1362,6 +1380,7 @@ def _prefix_ranges(
             )
             (fixed if term.operator in (">", ">=") else above).append(bound)
     ranges: list[sp.KeyRange] = []
+    narrowed = False
     for point in sorted(points):
         literals = tuple(literal_of[i][value] for i, value in enumerate(point))
         lowers, uppers = list(fixed), list(above)
@@ -1389,8 +1408,9 @@ def _prefix_ranges(
             start = sp.KeyBound((*literals, lower[1]), inclusive=lower[2])
         if upper is not None:
             end = sp.KeyBound((*literals, upper[1]), inclusive=upper[2])
+        narrowed = narrowed or lower is not None or upper is not None
         ranges.append(sp.KeyRange(start, end))
-    return ranges
+    return ranges, narrowed
 
 
 def _residual_check(
@@ -1410,10 +1430,14 @@ def _residual_check(
         tuple(point[prefix.index(c)] for c in enforced) for point in points
     }  # the enforced values the ranges read
     groups: dict[tuple[Any, ...], set[tuple[object, ...]]] = {}
-    for row in scan_tuple.rows:
+    superset: dict[str, dict[Any, Any]] = {c: {} for c in rest}
+    for row, literals in zip(scan_tuple.rows, scan_tuple.literals, strict=True):
         key = tuple(_physical_key_value(row[at[c]], kinds[c]) for c in enforced)
         if key in read:
             groups.setdefault(key, set()).add(tuple(row[at[c]] for c in rest))
+            for c in rest:
+                physical = _physical_key_value(row[at[c]], kinds[c])
+                superset[c].setdefault(physical, literals[at[c]])
     if not groups:
         rows: list[tuple[object, ...]] = [
             tuple(row[at[c]] for c in rest) for row in scan_tuple.rows
@@ -1435,7 +1459,15 @@ def _residual_check(
         _membership_values(tuple(row[i] for row in rows), kinds[column])
         for i, column in enumerate(columns)
     ]
-    return _TupleCheck(columns, values)
+    return _TupleCheck(
+        columns,
+        values,
+        {
+            column: list(found.values())
+            for column, found in superset.items()
+            if found and all(literal is not None for literal in found.values())
+        },
+    )
 
 
 class _KeyRangePlan(NamedTuple):
@@ -1927,8 +1959,9 @@ class SpiralDBTable:
         # With tuple memberships every condition plans the key ranges together
         # (ITL-2242); the ranges also enforce the memberships of the prefix columns.
         checks: list[_TupleCheck] = []
+        push_superset = False
         if tuples:
-            key_ranges, handled, checks = _plan_tuples(
+            key_ranges, handled, checks, push_superset = _plan_tuples(
                 tuples, terms, key_columns, reading.found
             )
         else:
@@ -1991,9 +2024,24 @@ class SpiralDBTable:
             else:
                 predicates.append(sp.eq(sp.column(column), literal))
         # The rest of a tuple membership is compared here, exactly, whatever the
-        # set's size (ITL-2242): the key prefix's point ranges already narrow the
-        # scan, and an OR of one AND of equalities per tuple measured slower than
-        # this comparison on a keyed table.
+        # set's size (ITL-2242). When no range after the key prefix narrows the
+        # read, the scan's filter also takes, within the budget, the values each
+        # such column may hold (a superset of the rows: a combination of two
+        # tuples' values passes it): it saves the transfer of a whole prefix's
+        # rows. With a narrowing range the ranges alone measured faster.
+        if push_superset:
+            for check in checks:
+                for column, literals in sorted(check.superset.items()):
+                    if len(literals) > membership_budget:
+                        continue
+                    field = sp.column(column)
+                    predicates.append(
+                        _balanced_predicate(
+                            [sp.eq(field, literal) for literal in literals], sp.or_
+                        )
+                    )
+                    membership_budget -= len(literals)
+                    pushed_comparisons += len(literals)
         # The bounds only narrow the candidate scan. Skip them if the required
         # comparisons already use the budget, and still check every membership locally.
         for column, (low, high) in fallback_bounds.items():
