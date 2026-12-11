@@ -1,158 +1,132 @@
 # ITL-2213: `Constant`, a provisional source of one row
 
-Status: spec for review (phase 1). Decisions CONSTANT-DESIGN and CONSTANT-SHARED
-(developer, December 10, 2026) are taken as given; this spec fills in the details the
-issue left open and says how each is built.
+Status: revised for developer decisions CONSTANT-ALWAYS-NAMED and CONSTANT-NEG-ZERO
+(December 10, 2026), which replace the earlier default-id design (CONSTANT-DESIGN and
+CONSTANT-SHARED are kept where they still apply). A `Constant` is always named.
 
 ## Purpose
 
 A function pod sometimes needs a value that is the same for every row: a threshold, a
-mode, a scale. `Constant` is a source of exactly one row that holds such values, so the
-value enters the pipeline as data, with its own source id, provenance and row hash:
+mode, a scale. `Constant` is a named source of exactly one row that holds such values,
+so the value enters the pipeline as data, with its own source id, provenance and row
+hash:
 
 ```python
-pod(images, Constant(threshold=0.5))
-pod(images, Constant(threshold=0.5, mode="fast"))
-pod(images, Constant({"threshold": 0.5}, source_id="default_threshold"))
+pod(images, Constant("params", threshold=0.5, mode="fast"))
+pod(images, Constant("params", {"threshold": 0.5, "source_id": "abc"}))
 ```
 
-The pod's automatic join of `images` (tags `a`, `b`, ...) with a source that has no tag
-column is a cross product, so every row of `images` receives the values. This was checked
-on `main`: `f.pod(images, one_row_source)` returns one row per image with the value
-joined, and the automatic `SelectDataColumns` drops what the function does not take.
-Joins and pods need no new code.
+The pod's automatic join of `images` with a source that has no tag column is a cross
+product, so every row of `images` receives the values, and the automatic
+`SelectDataColumns` drops what the function does not take. Joins and pods need no new
+code.
 
 ## Shape
 
-- One row. No tag column. One data column per value, in **name order** (the order the
-  values are given in is not kept, as for `AddTags`, ITL-1269), so the table, its hash,
-  the default source id and every downstream hash are the same for any keyword order.
+- One row. No tag column. One data column per value, in **name order**: the order the
+  values are given in is not kept (as for `AddTags`, ITL-1269), so the table, the record
+  id, the source-info tokens and every hash are the same for any keyword or mapping
+  order.
 - Each column's type is the value's exact Python type mapped by the data context's type
   converter: `bool` to `bool`, `int` to `int64`, `float` to `double`, `str` to
-  `large_string`, `bytes` to `large_binary`. Every column is **non-nullable** (so a
-  function parameter typed `float` accepts it).
-- Record id: the position, `row_0` (`record_id_columns=()`; key columns `()` in the
-  identity). There is no other row, and there are no tag columns to key on.
-- No data-tags (there are no tags), so `tag_only_columns` does not apply and is not taken.
+  `large_string`, `bytes` to `large_binary`. Every column is **non-nullable**.
+- No data-tags (there are no tags); `tag_only_columns` does not apply and is not taken.
 
 ## Construction
 
 ```python
 class Constant(RootSource):
-    def __new__(cls, mapping=None, /, *, source_id=None, **values): ...
-    def __init__(self, mapping=None, /, *, source_id=None, **values): ...
+    def __new__(cls, name, mapping=None, /, **values): ...
 ```
 
-- Values are given either as keywords or as one positional mapping (`Mapping[str, value]`).
-- **Both a mapping and keywords: refused** (`TypeError`). `Condition.of` merges the two
-  and refuses only a name given twice with different values; `Constant` is stricter
-  because the mapping form exists only for names a keyword cannot spell, and there is
-  no use in mixing the two. One rule, no merge.
-- **A column named `source_id`** (or any name that is not a Python identifier) is given
-  in the mapping form: `Constant({"source_id": "abc"})`. The keyword `source_id` is
-  always the source's name.
+- **The name is required**, the first positional argument (positional only). It is the
+  source's name: the source id is `constant_v1:<name>` (`source_ids.build_source_id`),
+  and the job slot is the name. It is checked as every given source name is
+  (`require_source_name`; `SourceNameWarning` for a name shaped like an id). There is no
+  `source_id` keyword, no unnamed `Constant` and no default id.
+- Values are given either as keywords or as one positional mapping (`Mapping[str,
+  value]`), never both (`TypeError`). Every keyword is a value, so `source_id=` or
+  `name=` is a column. The mapping form is for names a keyword cannot spell.
 - **No value: refused** (`ValueError("Constant: no value given")`), also for an empty
   mapping.
-- **Names**: a name must be a non-empty `str` (`TypeError` / `ValueError`), and is
-  checked by the source rules every source uses: `require_source_column_names` (the
-  reserved `_` prefix, `ReservedColumnNameError`) and
-  `schema_utils.require_names_without_separator` (`::`).
-- **Values**: exactly `bool`, `int`, `float`, `str` or `bytes`, checked by `AddTags`'s
-  `_checked_value` (exact type, no subclass other than `bool`; `int` in the `int64` range;
-  `float` finite, so NaN and infinities are refused). The check is moved, unchanged, to a
-  shared place both use (`core/constant_values.py`: `checked_constant_value`,
-  `ConstantValue`, the type tokens), so there is one rule. Errors name the column:
-  `Constant: value 'threshold': ...`. `None`, `Decimal`, `datetime`, `date`, lists,
-  arrays, a `str` subclass and every other type are refused at construction. Richer
-  types come later with an explicit schema (not in this issue).
-- **`-0.0` is refused** (`ValueError`, "write 0.0"). Reason: Orcapod's table hash
-  (`arrow_v1`) normalizes `-0.0` to `0.0` (the float rule, ITL-1179), so
-  `Constant(x=-0.0)` and `Constant(x=0.0)` would have one default source id and one
-  content hash while storing different bits: two objects with one hash, which the
-  one-source-object-per-hash rule refuses in a job, and a cache keyed by the hash would
-  serve one for the other. Stored values are never rewritten, so the value is refused,
-  not changed to `0.0`. `AddTags` keeps accepting `-0.0` (a tag is not hashed into a
-  source id); the extra check is `Constant`'s own, applied after the shared one.
+- **Names**: a column name must be a non-empty `str` (`TypeError` / `ValueError`),
+  checked by the rules every source uses: `require_source_column_names` (the reserved `_`
+  prefix, `ReservedColumnNameError`) and `schema_utils.require_names_without_separator`
+  (`::`).
+- **Values**: exactly `bool`, `int`, `float`, `str` or `bytes`, checked by the rule
+  `AddTags` uses (`core/constant_values.py`: `checked_constant_value`): exact type, no
+  subclass other than `bool`; `int` in the `int64` range; `float` finite, so NaN and
+  infinities are refused. Errors name the column (`Constant: value 'threshold': ...`).
+  `None`, `Decimal`, `datetime`, `date`, lists, a `str` subclass and every other type
+  are refused.
+- **`-0.0` is `0.0`** (CONSTANT-NEG-ZERO). Orcapod matches and hashes `-0.0` as `0.0`
+  (the float rule), so `Constant` takes `-0.0` as the value `0.0`: it holds and stores
+  `0.0` (positive zero bits), normalized at construction before the sharing key is
+  built. `Constant(n, x=-0.0)` is `Constant(n, x=0.0)`: one object, one record id,
+  stored bits of `+0.0`, whichever is built first. `AddTags` is unchanged.
 - No `label`, `data_context` or `config` arguments: a `Constant` uses the default data
-  context. Every keyword other than `source_id` is a value. (These would also break the
-  sharing below: one object cannot carry two labels.)
-- `source_id`: the source's name, as for every source (`constant_v1:<name>`); checked by
-  `RootSource` (`require_source_name`, `SourceNameWarning` for a name shaped like an id).
+  context. (One shared object cannot carry two labels.)
 
 ## Identity
 
-An ordinary root source, built through `SourceStreamBuilder` from the one-row table:
+Built through `SourceStreamBuilder` from the one-row values table:
 
-- `SOURCE_KIND = "constant"`, `SOURCE_VERSION = 1`, so the id is `constant_v1:<name>`.
-- Default name: the builder's hash default, `<algorithm label>:<hex>` of the table
-  (`hash_source_name`), so the values (names, types, values) enter the source id.
-  The default source id is `constant_v1:arrow_v1:<hex>`.
-- Content hash: the root source recipe `(source_id, Arrow schema identity, ())`.
-  With a given `source_id` the value does not enter the content hash (a source's content
-  hash is an address), but it enters every row's data hash, so a function's memoized
-  results stay correct when the value changes under one name.
-- Pipeline hash: the Arrow schema identity (names and types), as for every source.
-- `TABLE_IS_ROWS = True`: `as_table()` and `iter_data()` read the one stream, as for
-  `ArrowTableSource`, so the sync and async orchestrators take the table route.
-- It is a job slot like any source (named by its source name), so
-  `job.bind({"<name>": Constant({...}, source_id="<name>")})` changes the value for a
-  run; bind's existing check requires the same column names and types.
+- `SOURCE_KIND = "constant"`, `SOURCE_VERSION = 1`: the id is `constant_v1:<name>`.
+- **Record id**: the labelled `arrow_v1` hash of the one-row values table (its names,
+  Arrow types and values), in its `to_string()` form, `arrow_v1:<hex>`. Built in
+  `stream_builder` as a record-id policy (`build(..., record_ids_from_values=True)`,
+  `stream_builder.value_row_identifiers`), as the derived source's lineage fold is a
+  policy of its own. The table hash does not depend on column order. So `True`, `1` and
+  `1.0` give three record ids, and another value under one name gives another record
+  id, so other entry ids downstream. The record id holds no source id. The site is
+  listed in the hash site inventory (`docs/reference/hashing.md`).
+- **Content hash**: the root source recipe, the source id, the Arrow schema identity and
+  the key columns `()`, plus the record-id policy marker
+  `("record_id_policy", "row_values")` (`stream_builder.RECORD_ID_POLICY_ROW_VALUES`),
+  so a cache kept under the hash never mixes rows of another policy. The **value is not
+  in it**: the content hash is an address. The value enters every row's record id and
+  data hash, so a function's memoized results stay correct when the value changes under
+  one name.
+- **Pipeline hash**: the Arrow schema identity (names and types), as for every source.
+- `TABLE_IS_ROWS = True`: the sync and async orchestrators take the table route.
+- It is a job slot like any source, named by its name, so
+  `job.bind({"params": Constant("params", threshold=2.0)})` gives the slot another value
+  for a run: every row is computed again; binding back the first value is served from
+  the stored results (the same record ids, so the same entries). Bind's existing check
+  requires the same column names and types.
 
 ## Provisional
 
-Listed in `PROVISIONAL_SOURCES` (`"Constant": "ITL-2213"`), `PROVISIONAL = True`; the
-`RootSource` constructor warns `ProvisionalHashWarning` once per process
-(`warn_provisional_source`) and identity reads note the use. Everything downstream of a
-`Constant` is outside the 0.4.0 freeze. No golden value moves; no golden entry is
-added (if one is added later it goes into the provisional files, declared
-`provisional=("Constant",)` like `DerivedSource`, which would need
-`DECLARABLE_PROVISIONAL_SOURCES`; not in this issue).
+Listed in `PROVISIONAL_SOURCES` (`"Constant": "ITL-2213"`), `PROVISIONAL = True`;
+building one warns `ProvisionalHashWarning` once per process and identity reads note the
+use. Everything downstream of a `Constant` is outside the 0.4.0 freeze. No golden entry
+exists or is added.
 
-## Sharing: one object per equal `Constant`
+## Sharing: one object per name and values
 
-Equal `Constant`s are one object in a process, so `Constant(threshold=0.5)` written
-twice in one job satisfies the one-source-object-per-hash rule (ITL-1469), while
-Constants with different values are different objects.
-
-- **Key**: `(data context key, given name or None, values)`, where `values` is the tuple
-  of `(name, type token, value)` in name order. The type token (`"bool"`, `"int"`,
-  `"float"`, `"str"`, `"bytes"`) is part of the key, so `True`, `1` and `1.0` are three
-  values (Python's `True == 1 == 1.0` would merge them; their Arrow types differ, so they
-  are three sources). `-0.0` is refused and NaN is refused, so float equality in the key
-  is exact. The keyword order does not enter the key (name order).
-- **Given name or `None`**, not the resolved name: a default-named `Constant` and one
-  given the same values with a name are two sources (two ids). Corner case, documented
-  and not refused: a name given equal to the default's text (`source_id="arrow_v1:<hex>"`)
-  gives a second object with the same id; a job holding both refuses them as one hash
-  with two objects, as for any source.
-- **Where**: in `Constant.__new__`; `__init__` does nothing, so the second call does
-  not rebuild or re-check anything. Validation happens before the lookup (the key needs
-  checked values), so a refused value is refused on every call. A lock guards the map
-  only: the source is built, and the provisional use warned or recorded, outside it,
-  because building can run user code (a warning handler) that may build a `Constant`,
-  on this thread or on another thread that holds the provisional-warning helper's lock
-  (calling that helper under the map's lock deadlocked, the opposite lock order). The
-  built source is published under the lock only if no equal one was published
-  meanwhile; otherwise the published one is returned, so there is still one object. An equal
-  construction that returns the shared object records the provisional use, as a new one
-  does (the warning stays once per process). `copy.copy` and `copy.deepcopy` return the
-  object itself.
-- **Weak map** (`weakref.WeakValueDictionary`), not a strong one. The rule needs one
-  object per hash among the objects a pipeline or job can hold; a job holds its
-  sources, so while any job (or variable) holds a `Constant` it stays in the map and the
-  next equal `Constant` returns it. When nothing holds it, no job can meet it again, and
-  a new object for the same values is harmless. A strong map would keep every value ever
-  built alive for the whole process (a sweep over thresholds grows without bound).
-- **Loading**: `from_config` builds through the same constructor, so a loaded job's
-  `Constant` is the live object when one exists. A saved default name is not passed
-  back as `source_id` (that would key the object as named and give a second object
-  for the live default one): the default is recomputed from the values and must equal
-  the saved name (otherwise `ValueError`: the saved job was made by another
-  implementation; this cannot happen within `constant_v1`). A given name is passed as
-  `source_id`.
-- Sharing has no other effect: nothing on a `Constant` can be changed after it is built
-  (no restriction, no `where()`); setting `label` or `data_context` raises `TypeError`
-  (a Constant is shared by every equal construction; build another one instead).
+- **Key**: `(class, data context key, name, values)`, where `values` is the tuple of
+  `(name, type token, value)` in name order. The type token makes `True`, `1` and `1.0`
+  three keys (Python's `True == 1 == 1.0` would merge them). `-0.0` is normalized to
+  `0.0` first and NaN is refused, so float equality in the key is exact. The given order
+  does not enter the key.
+- The same name and values built twice is **one object**, so one value written twice in
+  a job is one source. The same name with different values is two objects with one
+  source id; a job holding both is refused (`InconsistentSourceError`, the
+  one-source-object-per-hash rule; with values of another type the two have different
+  schemas, refused by the same error).
+- **Where**: in `Constant.__new__`; `__init__` does nothing, so an equal construction
+  does not rebuild or re-check. Values are checked before the lookup, so a refused
+  value is refused on every call. A lock guards the map only: the source is built, and
+  the provisional use warned or recorded, outside it (building can run a warning
+  handler that builds a `Constant`, on this thread or another thread holding the
+  provisional-warning helper's lock). A built source is published under the lock only if
+  no equal one was published meanwhile; otherwise the published one is returned. An
+  equal construction that returns the shared object records the provisional use.
+- **Weak map** (`weakref.WeakValueDictionary`): a `Constant` nothing holds is not kept
+  alive; a job holds its sources, so while it lives the next equal `Constant` is the
+  same object.
+- Nothing on a `Constant` can be changed: setting `label` or `data_context` raises
+  `TypeError`; `copy.copy` and `copy.deepcopy` return the object itself.
 
 ## Saved config
 
@@ -161,58 +135,47 @@ Constants with different values are different objects.
     "source_type": "constant",
     "values": [{"name": "mode", "type": "str", "value": "fast"},
                {"name": "threshold", "type": "float", "value": 0.5}],
-    "source_name": ..., "source_name_given": ..., "source_version": 1,
+    "source_name": "params", "source_name_given": True, "source_version": 1,
     ...identity fields (`_identity_config`)...
 }
 ```
 
-Values in name order, each with its type token; a `bytes` value as hex text, as
-`AddTags` saves it. `from_config` rebuilds each value from its token (an unknown token
-is a `ValueError`) and checks it like a new value. A saved value must already be of the
-form its token names, as JSON decodes it, and is never converted: a `bool` a JSON
-boolean, an `int` a JSON integer (not a boolean), a `float` a JSON number with a fraction
-or exponent, a `str` a string, a `bytes` value hex text; anything else is a `TypeError`
-naming the column (`constant_values.exact_saved_constant_value`). `Constant` is added to the source
-registry of `pipeline/serialization.py` (and its saved display name). Neither
-`pipeline/job.py` nor `pipeline/base.py` is touched.
+The config holds the name and the values, in name order, each with its type token; a
+`bytes` value as hex text. `from_config` rebuilds through the constructor,
+`Constant(name, values)`, so a loaded job's `Constant` is the live object when one
+exists. A saved value must already be of the form its token names, as JSON decodes it,
+and is never converted (`constant_values.exact_saved_constant_value`); an unknown token
+is a `ValueError`. A config without a name is refused.
 
 ## Public API and docs
 
-- `orcapod.sources.Constant` (exported from `core/sources/__init__.py`), API page entry
-  in `docs/api/sources.md`.
-- `docs/concepts/sources.md`: a short section "Constant values" with the several-value
-  form (`Constant(threshold=0.5, mode="fast")` given to a pod over a stream with tags),
-  the mapping form for a `source_id` column and a given name, and the provisional
-  listing updated (`['Constant', 'DerivedSource', 'PollingSource']`). Samples follow the
-  docs-sample rules (every printed line shown).
+- `orcapod.sources.Constant`, API entry in `docs/api/sources.md`.
+- `docs/concepts/sources.md`, "Constant values": the several-value form given to a pod
+  over a stream with tags, the mapping form, binding another value.
 - `changelog.d/ITL-2213.md` (`### Added`).
 
-## Tests (`tests/test_core/sources/test_constant.py`, public interface only)
+## Tests (`tests/test_core/sources/test_constant.py`, public interface)
 
 1. Shape: one row, no tags, columns in name order, Arrow types and non-nullable flags;
-   record id `row_0`; default source id `constant_v1:arrow_v1:<hex>`.
-2. Several values in more than one keyword order (and the mapping form in another
-   order): one object, the same source id, content hash, pipeline hash and table.
-3. A pod over a stream with two tag columns and two data columns (and a second
-   arrangement: tag order reversed, table layout changed): every row gets the values,
-   results equal across arrangements; run in a job on the sync and the async
-   orchestrator, results equal.
-4. Rebinding the slot to another value (same given name) recomputes every row; binding
-   back to the first value serves the stored results (no function call, counted).
-5. Two equal Constants in one job: one object, the job runs. Two with different
-   values under one given name in one job: one source id, so one slot, held by two
-   objects: refused by the one-source-object rule (`InconsistentSourceError`; with
-   values of one type the two have one content hash, with another type two schemas).
-   `SourceSlotNameCollisionError` is what two kinds under one name give (a `Constant`
-   and a `DictSource` named `params`), since their source ids differ.
-6. Every refused value type (`None`, `Decimal`, `datetime`, `date`, `list`, a `str`
-   subclass, an `int` subclass, `int` out of range, NaN, infinities, `-0.0`); refused
-   names (`_x`, `a::b`, `""`, non-`str`); an empty Constant; a mapping with keywords.
-7. `True`, `1` and `1.0` are three objects with three source ids.
-8. Save and load: a job over a default-named and a given-named Constant reloads with the
-   same values and source ids (bytes included), and the loaded source is the live object.
-9. Provisional: listed, marked, warns once; `test_order_invariance` gets a case for the
-   new source kind if it enumerates exported sources.
+   source id `constant_v1:<name>`; record id `arrow_v1:<hex>`, equal to the hash of the
+   values table.
+2. Several values in more than one keyword and mapping order: one object, one record id,
+   source-info tokens, content hash, pipeline hash and table.
+3. `True`, `1` and `1.0`: three objects, three record ids, one source id.
+4. A pod over a stream with two tag and two data columns, in two arrangements; a job on
+   the sync and the async orchestrator.
+5. Rebinding the slot to another value recomputes; binding back is served from the
+   stored results.
+6. The same name and values twice is one object; the same name with different values in
+   one job is refused (`InconsistentSourceError`).
+7. Every refused value (`None`, `Decimal`, `datetime`, `date`, `list`, `dict`, a `str` or
+   `int` subclass, `int` out of range, NaN, infinities); refused names; a missing or
+   non-string source name; an empty Constant; a mapping with keywords.
+8. `-0.0`: both build orders give one object, one record id and stored `+0.0` bits;
+   `-0.0` among several values in more than one order.
+9. Save and load round trip (bytes included), the loaded source the live object.
+10. The content hash holds the policy marker and not the value.
+11. Provisional: listed, marked, warns once; the order-invariance case.
 
 ## Out of scope
 
