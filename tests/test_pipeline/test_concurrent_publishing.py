@@ -22,9 +22,11 @@ import time
 import traceback
 import warnings
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from multiprocessing.pool import Pool
 from pathlib import Path
 
+import pyarrow as pa
 import pytest
 
 from orcapod import PipelineRepository
@@ -154,6 +156,58 @@ def test_publishers_of_two_names_on_threads_keep_their_own_versions(
                 if published_name == name
             }
             assert [v.version for v in versions] == [1, 2]
+
+
+def test_publication_read_keeps_its_snapshot_during_the_first_append(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    before_append, allow_append = threading.Event(), threading.Event()
+    append = fake_spiral_sdk.FakeKeyedTable.append
+    get_metadata = fake_spiral_sdk.FakeKeyedTable.get_metadata
+
+    def wait_to_append(
+        table: fake_spiral_sdk.FakeKeyedTable, data: pa.Table
+    ) -> fake_spiral_sdk.FakeKeyedTable:
+        before_append.set()
+        assert allow_append.wait(10)
+        return append(table, data)
+
+    with fake_spiral_sdk.install(tmp_path), ThreadPoolExecutor(1) as executor:
+        writer = PipelineRepository(cp.open_database("spiral-unlocked", tmp_path))
+        reader = cp.open_database("spiral-unlocked", tmp_path)
+        monkeypatch.setattr(fake_spiral_sdk.FakeKeyedTable, "append", wait_to_append)
+        publishing = executor.submit(writer.publish, cp.make_job("daily", 1))
+
+        def read_metadata(table: fake_spiral_sdk.FakeKeyedTable) -> dict[str, bytes]:
+            # Let the writer commit and set the metadata marker after the reader
+            # pinned version 0, but before it reads the table's latest metadata.
+            if (
+                table.version_id == "0"
+                and threading.current_thread() is threading.main_thread()
+            ):
+                allow_append.set()
+                _ = publishing.result(timeout=10)
+            return get_metadata(table)
+
+        def read_publications() -> pa.Table | None:
+            return reader.get_records_with_column_value(
+                _TABLE_PATH,
+                {"pipeline_name": '["daily"]'},
+                columns=("pipeline_name",),
+                committed_only=True,
+            )
+
+        try:
+            assert before_append.wait(10)
+            monkeypatch.setattr(
+                fake_spiral_sdk.FakeKeyedTable, "get_metadata", read_metadata
+            )
+            assert read_publications() is None
+            assert publishing.result(timeout=10).version == 1
+            rows = read_publications()
+            assert rows is not None and rows.num_rows == 1
+        finally:
+            allow_append.set()
 
 
 # ----------------------------------------------------------------- the SpiralDB write lock

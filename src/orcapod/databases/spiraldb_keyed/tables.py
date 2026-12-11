@@ -230,6 +230,9 @@ class _KeyedTable(Protocol):
     def resource_id(self) -> str: ...
 
     @property
+    def version_id(self) -> str: ...
+
+    @property
     def key_columns(self) -> tuple[str, ...]: ...
 
     def schema(self) -> pa.Schema: ...
@@ -316,6 +319,11 @@ class _LazySnapshot:
     def resource_id(self) -> str:
         """Return the known table ID without opening the snapshot."""
         return self._table_id
+
+    @property
+    def version_id(self) -> str:
+        """Return the version of the snapshot, opening it on first use."""
+        return self.open().version_id
 
     @property
     def key_columns(self) -> tuple[str, ...]:
@@ -1744,7 +1752,9 @@ def _holds_rows(
         metadata: Metadata of a database table using this format.
     """
     if metadata.get(_HOLDS_ROWS) == b"1":
-        return True
+        # Metadata is shared across versions. A first append can set this
+        # marker after the reader opened the empty, key-only snapshot.
+        return table.version_id != "0"
     with service_call("read a key of a database table"):
         keys = table.scan(columns, limit=1).to_table()
     return keys.num_rows > 0
