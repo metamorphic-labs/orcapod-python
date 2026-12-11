@@ -883,6 +883,26 @@ versions start again at 1. A database that cannot list its tables gives a
 warning instead, and the read goes on.
 Use `list_versions(name)` for the history and `load(name, ver=...)` for a
 specific version. Omitting `ver` loads the latest version.
+`publication(name, ver=...)` reads the record of one publication (the latest
+when `ver` is omitted) and raises `KeyError` when there is none.
+
+A job keeps the record of its publication in `job.publication`: the record
+`publish` returned, or the record of the publication `load` read, for a full
+load and a `read_only=True` view alike. Publishing again replaces it. It
+records that event only: a job changed after it was published or loaded keeps
+the record until it is published again. A new job, a job saved to or loaded
+from a file, and a job a template was added to have `None`.
+
+```python
+print(job.publication == publication)
+# True
+print(reader.publication(publication.name) == publication)
+# True
+print(published_job.publication == publication, published_sources.publication == publication)
+# True True
+print(loaded.publication)
+# None
+```
 A change confined to the run ID, status, unbound-source list, or advisory row
 counts keeps the same version. Changes to input rows that leave the saved job's
 identities unchanged also keep the same version. Any other change to the saved

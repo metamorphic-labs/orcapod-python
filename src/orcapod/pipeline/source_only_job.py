@@ -28,6 +28,7 @@ if TYPE_CHECKING:
     from orcapod.core.nodes import JobNode
     from orcapod.pipeline.dag import OrcaDAG
     from orcapod.pipeline.diagram import Direction, PipelineDiagram
+    from orcapod.pipeline.repository import PipelinePublication
     from orcapod.protocols.core_protocols import StreamProtocol
     from orcapod.side_effects import SideEffectJobNode
     from orcapod.types.provenance import Highlight
@@ -168,6 +169,8 @@ class SourceOnlyPipelineJob:
             entry raises `KeyError` with the reason. Configured sources open on
             lookup or when either mapping is enumerated.
         unavailable: Read-only mapping of excluded entries to their reasons.
+        publication: The record of the repository publication the view was
+            loaded from, or ``None`` for a view of a saved job file.
     """
 
     name: tuple[str, ...]
@@ -178,6 +181,7 @@ class SourceOnlyPipelineJob:
     _schemas: Mapping[str, SavedSchemaDisplay] = field(repr=False, compare=False)
     _source_details: Mapping[str, str] = field(repr=False, compare=False)
     _source_keys: Mapping[str, str] = field(repr=False, compare=False)
+    publication: PipelinePublication | None = field(default=None, compare=False)
 
     def __getattr__(self, item: str) -> Any:
         """Look up stored sources by node label as attribute access."""

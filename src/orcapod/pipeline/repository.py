@@ -316,6 +316,16 @@ def _publication_from_row(
 _DECODE_ERRORS = (ValueError, KeyError, TypeError, AttributeError)
 
 
+def _decoded_publication(
+    name: tuple[str, ...], version: int, row: dict[str, object]
+) -> PipelinePublication:
+    """Decode one stored publication row, naming the publication when it cannot."""
+    try:
+        return _publication_from_row(row)
+    except _DECODE_ERRORS as exc:
+        raise _unreadable_publication(name, version) from exc
+
+
 def _unreadable_publication(name: tuple[str, ...], version: object) -> RuntimeError:
     """The refusal of a listed publication whose saved job cannot be read."""
     return RuntimeError(
@@ -412,6 +422,7 @@ class PipelineRepository:
         publication and preserves its version, timestamp, author and
         description. The job hash is the job's identity alone, so a new version
         can share it with an earlier one when only the saved document differs.
+        The returned record becomes ``job.publication``.
 
         Args:
             job: The compiled job to publish.
@@ -431,6 +442,20 @@ class PipelineRepository:
                 compile, was interrupted and the job has not recovered (as
                 ``job.run`` refuses; ITL-2208); nothing is written then.
         """
+        publication = self._publish(job, name, author, description)
+        # The job records what it was last published as (ITL-2260). Kept in this
+        # one place so that the publish-side record can be dropped on its own.
+        job._publication = publication  # pyright: ignore[reportPrivateUsage]  # the record of this publish
+        return publication
+
+    def _publish(
+        self,
+        job: PipelineJob,
+        name: str | tuple[str, ...] | None,
+        author: str | None,
+        description: str | None,
+    ) -> PipelinePublication:
+        """Publish a saved snapshot and return its publication (see ``publish``)."""
         job._refuse_interrupted_install("publish")  # pyright: ignore[reportPrivateUsage]  # a marked job's graph may be partial (ITL-2208)
         name = _name_tuple(job.name if name is None else name)
         if not self._database.stores_records:
@@ -741,16 +766,18 @@ class PipelineRepository:
 
         Returns:
             A `PipelineJob` by default, or a `SourceOnlyPipelineJob` when
-            `read_only=True`.
+            `read_only=True`. Its ``publication`` is the loaded publication's
+            record.
 
         Raises:
             KeyError: If the name or requested version has no publication.
             ValueError: If the name or version is invalid, or the job cannot be loaded.
         """
-        name, ver, saved_text = self._saved_publication(name, ver)
+        name, ver, row = self._publication_row(name, ver)
+        publication = _decoded_publication(name, ver, row)
         try:
-            return PipelineJob._load_saved_job(
-                StringIO(saved_text),
+            job = PipelineJob._load_saved_job(
+                StringIO(cast(str, row[_SAVED_JOB])),
                 database=database,
                 result_database=result_database,
                 read_only=read_only,
@@ -759,11 +786,42 @@ class PipelineRepository:
         except ValueError as exc:
             exc.add_note(f"Loading pipeline {name!r} at version {ver}.")
             raise
+        if isinstance(job, SourceOnlyPipelineJob):
+            return replace(job, publication=publication)
+        job._publication = publication  # pyright: ignore[reportPrivateUsage]  # the record of this load (ITL-2260)
+        return job
+
+    def publication(
+        self, name: str | tuple[str, ...], ver: int | None = None
+    ) -> PipelinePublication:
+        """Return the record of one publication.
+
+        Args:
+            name: Pipeline name as a string or tuple of name components.
+            ver: Publication to describe. Defaults to the latest version.
+
+        Returns:
+            The publication's record, as `list_versions` lists it.
+
+        Raises:
+            KeyError: If the name or requested version has no publication.
+            ValueError: If the name or version is invalid.
+            RuntimeError: If the stored publication cannot be read.
+        """
+        name, ver, row = self._publication_row(name, ver)
+        return _decoded_publication(name, ver, row)
 
     def _saved_publication(
         self, name: str | tuple[str, ...], ver: int | None
     ) -> tuple[tuple[str, ...], int, str]:
         """Return the name, version, and saved job text of a publication."""
+        name, ver, row = self._publication_row(name, ver)
+        return name, ver, cast(str, row[_SAVED_JOB])
+
+    def _publication_row(
+        self, name: str | tuple[str, ...], ver: int | None
+    ) -> tuple[tuple[str, ...], int, dict[str, object]]:
+        """Return the name, version, and stored row (saved job included) of a publication."""
         name = _name_tuple(name)
         if ver is None:
             latest = self._latest(name)
@@ -778,4 +836,4 @@ class PipelineRepository:
         rows = self._publication_rows(name, ver)
         if rows is None or not rows.num_rows:
             raise KeyError(f"Pipeline {name!r} has no publication at version {ver}.")
-        return name, ver, cast(str, rows[_SAVED_JOB][0].as_py())
+        return name, ver, rows.slice(0, 1).to_pylist()[0]
