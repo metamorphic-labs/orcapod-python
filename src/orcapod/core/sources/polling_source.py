@@ -191,7 +191,11 @@ class PollingSource(RootSource, Generic[T]):
     consumed while the previous poll iteration was still executing — i.e. the
     loop fell behind its scheduled tick), retries up to 3 consecutive
     ``poll()``/``fetch()`` errors with 1-second exponential backoff, and
-    resets error and overrun counters on every clean tick.
+    resets error and overrun counters on every clean tick. An async run over
+    such a source ends only when ``duration`` elapses, a limit is reached or the
+    run is cancelled; for a backend that runs out of rows, set
+    ``PollingConfig(stop_when_idle=True)`` to end at the first poll that finds
+    nothing new (ITL-2253).
 
     Schema declaration:
         ``impl.schema()`` can declare the unified column schema as a Python
@@ -1274,6 +1278,8 @@ class PollingSource(RootSource, Generic[T]):
                     await asyncio.sleep(next_tick - now)
 
                 # ── 3. Poll + fetch + commit (optimistic lock) ───────────────
+                found_rows = False
+                new_stream: ArrowTableStream | None = None
                 try:
                     # Brief lock: snapshot cursor only.
                     with self._state_lock:
@@ -1336,6 +1342,9 @@ class PollingSource(RootSource, Generic[T]):
                         )
 
                     consecutive_errors = 0
+                    found_rows = (
+                        new_stream is not None and new_stream.as_table().num_rows > 0
+                    )
 
                 except asyncio.CancelledError:
                     raise
@@ -1374,6 +1383,18 @@ class PollingSource(RootSource, Generic[T]):
                     await asyncio.sleep(backoff)
                     continue  # retry — do not advance next_tick
 
+                # ── 3b. Idle check (``stop_when_idle``, ITL-2253) ────────────
+                # A poll that found nothing new ends a finite source; rows a
+                # concurrent sync caller committed are yielded by the final
+                # drain below.
+                if cfg.stop_when_idle and not found_rows:
+                    logger.info(
+                        "PollingSource %r: no new rows and stop_when_idle is set. "
+                        "Terminating source.",
+                        self.source_id,
+                    )
+                    break
+
                 # ── 4. Tick advancement (start-to-start) ─────────────────────
                 now = loop.time()
                 intervals_consumed = floor((now - next_tick) / cfg.interval)
@@ -1410,7 +1431,7 @@ class PollingSource(RootSource, Generic[T]):
 
             # ── Final drain ───────────────────────────────────────────────────
             # Yield any batch committed in the last iteration before a
-            # duration/overrun/max-errors break.  CancelledError and fatal
+            # duration/overrun/max-errors/idle break.  CancelledError and fatal
             # raises skip this intentionally — their consumers will not read
             # further items.
             while local_batch_idx < len(self._batches):

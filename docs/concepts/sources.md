@@ -1900,6 +1900,17 @@ below it runs) polls it again, and a poll that fails again raises, as it did bef
 check existed; a run whose nodes are all current proceeds. Reading a polling source's held
 rows after a failed check is ITL-1139.
 
+**How long a `PollingSource` polls (ITL-2253).** A sync run (`job.run()`) reads a polling
+source by polling it once. An async run (`await job.run_async()`) runs the source's polling
+loop, which by default is live: it polls every `PollingConfig.interval` seconds and ends
+only when `duration` elapses (`duration=0`, the default, never elapses), an error or
+overrun limit is reached, or the run is cancelled. So an async run over a backend that
+has run out of rows does not end on its own. For a backend that is finite, set
+`PollingConfig(stop_when_idle=True)`: the loop then ends at the first poll that finds no
+new rows (`poll()` returns `False`, or `fetch()` returns no rows), after passing on every
+row fetched, and the async run gives the rows a sync run gives. `duration` and the error
+limits still apply. A saved job keeps the option with the source's `polling_config`.
+
 A source that takes in new data keeps its record id rule. Without key columns, a
 row's record id comes from its position, so a row that moves (a reorder or rows inserted
 before it) gets another id and is recorded as a new entry; its function result is still reused, because

@@ -792,6 +792,12 @@ class PollingConfig:
         error_backoff_base: Base wait in seconds for exponential backoff on
             errors. Wait after the nth error is
             ``error_backoff_base * 2 ** (n - 1)``.
+        stop_when_idle: End the async polling loop at the first poll that finds
+            no new rows (``poll()`` returns ``False``, or ``fetch()`` returns no
+            rows), after yielding every row already fetched. ``False`` (the
+            default) keeps polling until ``duration`` elapses or the run is
+            cancelled. ``duration`` and the error limits still apply. Sync
+            reads poll once either way (ITL-2253).
     """
 
     interval: float = 1.0
@@ -799,6 +805,7 @@ class PollingConfig:
     max_missed_intervals: int = 5
     max_consecutive_errors: int = 3
     error_backoff_base: float = 1.0
+    stop_when_idle: bool = False
 
     def __post_init__(self) -> None:
         if self.interval <= 0:
