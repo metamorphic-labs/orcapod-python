@@ -16,7 +16,7 @@ import threading
 import uuid
 import warnings
 from collections import defaultdict
-from collections.abc import Callable, Coroutine
+from collections.abc import Callable, Collection, Coroutine
 from typing import TYPE_CHECKING, Any, Literal, TypeVar, cast
 
 from orcapod.channels import BroadcastChannel, Channel
@@ -46,6 +46,7 @@ if TYPE_CHECKING:
     from orcapod.core.nodes.operator_node import OperatorJobNode
     from orcapod.core.nodes.source_node import SourceJobNode
     from orcapod.pipeline.dag import GraphProtocol
+    from orcapod.pipeline.key_demand import KeyPushdown
     from orcapod.protocols.core_protocols import (
         DataProtocol,
         TagProtocol,
@@ -78,15 +79,24 @@ class AsyncPipelineOrchestrator:
             ``min(buffer_size, BATCH_BUFFER_SIZE)`` record batches, each of at most
             its producer's batch size in rows (a batched source's ``batch_rows``):
             a bound in batches, not rows or bytes. Below 1: unbounded.
+        error_policy: What a failed row does: ``"continue"`` records it and goes
+            on, ``"fail_fast"`` stops the run.
+        join_key_pushdown: Read a large keyed source that is joined with a small
+            input only at the small input's key tuples (``pipeline.key_demand``,
+            ITL-2256). An execution detail that changes no result; ``False`` reads
+            every source whole, to rule it out when diagnosing.
     """
 
     def __init__(
         self,
         buffer_size: int = 64,
         error_policy: Literal["continue", "fail_fast"] = "continue",
+        *,
+        join_key_pushdown: bool = True,
     ) -> None:
         self._buffer_size = buffer_size
         self._error_policy: Literal["continue", "fail_fast"] = error_policy
+        self._join_key_pushdown = join_key_pushdown
 
     def run(
         self,
@@ -227,6 +237,7 @@ class AsyncPipelineOrchestrator:
             rows_on_read,
         )
         from orcapod.pipeline.column_demand import read_columns
+        from orcapod.pipeline.key_demand import plan_key_pushdowns
         from orcapod.pipeline.observer import NoOpObserver
 
         run_id = run_id or str(uuid.uuid4())
@@ -276,8 +287,17 @@ class AsyncPipelineOrchestrator:
             # The region's descriptions are read here, in one zero-row derivation
             # (each node derived once, not once per channel and per upstream path);
             # the memo ends before any task starts.
+            # Source nodes read once their join's other input is complete, restricted
+            # to its key tuples (ITL-2256); each stays on main's row route.
+            pushdowns = (
+                plan_key_pushdowns(graph, held_rows if held_rows is not None else {})
+                if self._join_key_pushdown
+                else {}
+            )
             with shared_zero_row_memo():
-                region = _batch_region(topo_order, in_edges, held_rows, snapshots)
+                region = _batch_region(
+                    topo_order, in_edges, held_rows, snapshots, excluded=pushdowns
+                )
                 for node in topo_order:
                     if node not in region:
                         continue
@@ -343,6 +363,25 @@ class AsyncPipelineOrchestrator:
                     node_output_channels[node] = ch
                     terminal_channels.append(ch)
 
+            # The other input of each pushdown's join passes through a tee that holds
+            # its rows until it decides the key tuples the source node reads at.
+            tees: list[tuple[Any, Any, Any, Any, Any]] = []
+            key_futures: dict[int, asyncio.Future[Any]] = {}
+            for source_node, pushdown in pushdowns.items():
+                position = next(
+                    i
+                    for i, upstream in enumerate(in_edges[pushdown.join])
+                    if upstream is pushdown.other
+                )
+                original = edge_readers[(pushdown.join, position)]
+                tee = Channel(buffer_size=buf)
+                key_future: asyncio.Future[Any] = (
+                    asyncio.get_running_loop().create_future()
+                )
+                key_futures[id(source_node)] = key_future
+                tees.append((source_node, pushdown, original, tee.writer, key_future))
+                edge_readers[(pushdown.join, position)] = tee.reader
+
             # Result collection
             collectors: dict[Any, list[tuple[TagProtocol, DataProtocol]]] = {}
             bindings_at_collection = {}
@@ -373,6 +412,12 @@ class AsyncPipelineOrchestrator:
             async with asyncio.TaskGroup() as tg:
                 for reader, row_writer in adapters:
                     tg.create_task(_rows_from_batches(reader, row_writer))
+                for source_node, pushdown, original, tee_writer, key_future in tees:
+                    tg.create_task(
+                        _tee_key_tuples(
+                            original, tee_writer, key_future, source_node, pushdown
+                        )
+                    )
                 for node in topo_order:
                     if node in region:
                         _start_region_node(
@@ -410,6 +455,20 @@ class AsyncPipelineOrchestrator:
                             node,
                             # The rows the plan took (ITL-1347, stage 5 changes it).
                             _send_held(held_rows[node], writer),
+                        )
+                    elif id(node) in key_futures:
+                        _start_node(
+                            tg,
+                            failed_nodes,
+                            node,
+                            _restricted_source_execution(
+                                node,
+                                writer,
+                                effective_observer,
+                                key_futures[id(node)],
+                                pushdowns[node],
+                                whole_outputs,
+                            ),
                         )
                     elif is_source_node(node):
                         _start_node(
@@ -583,6 +642,107 @@ async def _source_execution(
         whole_outputs[id(node)] = whole
         if isinstance(writer, _CollectingWriter):
             writer.discard_collected()
+
+
+async def _restricted_source_execution(
+    node: Any,
+    writer: Any,
+    observer: Any,
+    key_future: asyncio.Future[Any],
+    pushdown: KeyPushdown,
+    whole_outputs: dict[int, Any],
+) -> None:
+    """A source node's ``async_execute`` once its join's other input is complete
+    (ITL-2256): restricted to that input's key tuples when they may be pushed,
+    otherwise whole, as before.
+
+    When the node sends a restricted read's rows, it returns its whole output,
+    recorded in ``whole_outputs`` (by the node's id), as for a projected read.
+    """
+    tuples = await key_future
+    if tuples is None:
+        await node.async_execute(writer, observer=observer)
+        return
+    whole = await node.async_execute(
+        writer, observer=observer, key_restriction=(pushdown.columns, tuples)
+    )
+    if whole is not None:
+        whole_outputs[id(node)] = whole
+        if isinstance(writer, _CollectingWriter):
+            writer.discard_collected()
+
+
+async def _tee_key_tuples(
+    reader: Any,
+    writer: Any,
+    key_future: asyncio.Future[Any],
+    source_node: Any,
+    pushdown: KeyPushdown,
+) -> None:
+    """Pass a join's other input on to the join, deciding first the key tuples its
+    source node is read at (ITL-2256).
+
+    The rows are held until the input ends, then the key tuples are decided
+    (``key_demand.key_tuples``, as the sync route decides them) and the rows sent on;
+    past ``MAX_KEY_ROWS`` rows the source node is read whole and the rows are sent
+    on as they come. The source node waits for the decision, never the join: no row
+    the join needs is held behind the source node's read.
+
+    Args:
+        reader: The other input's row channel to the join.
+        writer: The join's row channel for that input.
+        key_future: Resolved with the key tuples, or ``None`` (read whole).
+        source_node: The source node read restricted.
+        pushdown: Its join, the other input and the key columns.
+    """
+    from orcapod.pipeline.key_demand import MAX_KEY_ROWS
+
+    held: list[Any] = []
+    try:
+        async for row in reader:
+            if key_future.done():
+                await writer.send(row)
+                continue
+            held.append(row)
+            if len(held) > MAX_KEY_ROWS:
+                key_future.set_result(None)
+                for kept in held:
+                    await writer.send(kept)
+                held = []
+        if not key_future.done():
+            key_future.set_result(_held_key_tuples(held, source_node, pushdown))
+            for kept in held:
+                await writer.send(kept)
+    finally:
+        if not key_future.done():
+            # The input failed or was cancelled: the run raises its error.
+            key_future.set_result(None)
+        await writer.close()
+
+
+def _held_key_tuples(
+    rows: list[Any], source_node: Any, pushdown: KeyPushdown
+) -> list[tuple[object, ...]] | None:
+    """The key tuples of the join's other input's ``rows`` (``key_demand.key_tuples``,
+    over the table of their tags), or ``None``: read the source whole."""
+    import pyarrow as pa
+
+    from orcapod.core.streams.base import typed_zero_row_table
+    from orcapod.pipeline.key_demand import key_tuples
+
+    if not rows:
+        return None
+    zero_rows = typed_zero_row_table(source_node)
+    if zero_rows is None:
+        return None
+    try:
+        tags = pa.concat_tables(
+            [tag.as_table().select(list(pushdown.columns)) for tag, _ in rows]
+        )
+    except (KeyError, ValueError, pa.ArrowInvalid):
+        # Rows whose tags do not hold the keys alike: the join decides, as before.
+        return None
+    return key_tuples(tags, pushdown.columns, zero_rows.schema)
 
 
 def _run_on_own_thread(
@@ -851,6 +1011,8 @@ def _batch_region(
     in_edges: Mapping[Any, list[Any]],
     held_rows: Mapping[Any, Any] | None,
     snapshots: dict[int, Any],
+    *,
+    excluded: Collection[Any] = (),
 ) -> set[Any]:
     """The nodes of a run whose outputs travel as Arrow record batches (ITL-1347,
     stage 5a), and the snapshot batch streams of the region's sources that read
@@ -875,6 +1037,8 @@ def _batch_region(
         topo_order: The run's nodes, in topological order.
         in_edges: Each node's inputs, in the operator's order.
         held_rows: The nodes the run holds rather than runs.
+        excluded: Nodes kept on main's row route: the source nodes read restricted
+            to their join's key tuples (``pipeline.key_demand``, ITL-2256).
         snapshots: Where the snapshot batch streams asked for are put, by node id,
             each as soon as it is acquired: the caller owns them from then on, and
             closes those no source task took (a later admission or setup step that
@@ -900,6 +1064,8 @@ def _batch_region(
     declared: dict[int, bool] = {}
     for node in topo_order:
         if held_rows is not None and node in held_rows:
+            continue
+        if node in excluded:
             continue
         if is_source_node(node):
             if not reads_as_its_class(node, SourceJobNode):

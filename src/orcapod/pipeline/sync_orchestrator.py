@@ -25,6 +25,7 @@ if TYPE_CHECKING:
     from collections.abc import Mapping
 
     from orcapod.pipeline.dag import GraphProtocol
+    from orcapod.pipeline.key_demand import KeyPushdown
     from orcapod.protocols.observability_protocols import ExecutionObserverProtocol
     from orcapod.protocols.core_protocols import StreamProtocol
 
@@ -46,8 +47,21 @@ class SyncPipelineOrchestrator:
     def __init__(
         self,
         error_policy: Literal["continue", "fail_fast"] = "continue",
+        *,
+        join_key_pushdown: bool = True,
     ) -> None:
+        """Configure the orchestrator.
+
+        Args:
+            error_policy: What a failed row does: ``"continue"`` records it and goes
+                on, ``"fail_fast"`` stops the run.
+            join_key_pushdown: Read a large keyed source that is joined with a small
+                input only at the small input's key tuples (``pipeline.key_demand``,
+                ITL-2256). An execution detail that changes no result; ``False``
+                reads every source whole, to rule it out when diagnosing.
+        """
         self._error_policy = error_policy
+        self._join_key_pushdown = join_key_pushdown
 
     def run(
         self,
@@ -86,6 +100,7 @@ class SyncPipelineOrchestrator:
             OrchestratorResult with each node's output stream.
         """
         from orcapod.pipeline.column_demand import read_columns
+        from orcapod.pipeline.key_demand import plan_key_pushdowns
         from orcapod.pipeline.observer import NoOpObserver
 
         run_id = run_id or str(uuid.uuid4())
@@ -110,10 +125,21 @@ class SyncPipelineOrchestrator:
             processed: set[Any] = set()
 
             held_streams = held if held is not None else {}
+            # Source nodes read after their join's other input, restricted to its
+            # key tuples (ITL-2256), and the stream each gives its join, by node id.
+            pushdowns = (
+                plan_key_pushdowns(graph, held_streams)
+                if self._join_key_pushdown
+                else {}
+            )
+            join_edges: dict[int, StreamProtocol] = {}
             for node in topo_order:
                 current = node
                 if node in held_streams:
                     outputs[node] = held_streams[node]
+                elif node in pushdowns:
+                    # Read at its join's turn, once the join's other input is complete.
+                    continue
                 elif is_source_node(node):
                     # The data columns its successors read, when known (ITL-1798).
                     demand = read_columns(node, graph)
@@ -133,10 +159,27 @@ class SyncPipelineOrchestrator:
                         load_only=load_only,
                     )
                 elif is_operator_node(node):
-                    input_streams = self._ordered_inputs(node, graph, outputs)
+                    for deferred in graph.predecessors(node):
+                        if deferred in pushdowns and deferred not in processed:
+                            current = deferred
+                            self._execute_restricted(
+                                deferred,
+                                pushdowns[deferred],
+                                outputs,
+                                join_edges,
+                                effective_observer,
+                            )
+                            processed.add(deferred)
+                            current = node
+                    input_streams = self._ordered_inputs(
+                        node, graph, outputs, join_edges
+                    )
                     outputs[node] = node.execute(
                         *input_streams, observer=effective_observer, load_only=load_only
                     )
+                    for deferred in graph.predecessors(node):
+                        # Read by its one successor, this join: no longer held.
+                        _ = join_edges.pop(id(deferred), None)
                 elif is_side_effect_node(node):
                     input_stream = self._single_input(node, graph, outputs)
                     # In a load-only run the node passes its rows on and delivers nothing.
@@ -193,13 +236,64 @@ class SyncPipelineOrchestrator:
         node: Any,
         graph: "GraphProtocol[Any]",
         outputs: dict[Any, StreamProtocol],
+        join_edges: Mapping[int, StreamProtocol] | None = None,
     ) -> list[StreamProtocol]:
-        """The output streams of an operator node's predecessors, in ``node.upstreams`` order."""
+        """The output streams of an operator node's predecessors, in ``node.upstreams``
+        order; a source node read restricted to this join's keys gives its restricted
+        rows (``join_edges``, ITL-2256)."""
         from orcapod.core.nodes.operator_node import ordered_operator_inputs
         from orcapod.core.operators.static_output_pod import at_edge
 
         predecessors = ordered_operator_inputs(node, graph.predecessors(node))
-        return [at_edge(outputs[p]) for p in predecessors]
+        edges = join_edges if join_edges is not None else {}
+        return [
+            edges[id(p)] if id(p) in edges else at_edge(outputs[p])
+            for p in predecessors
+        ]
+
+    @staticmethod
+    def _execute_restricted(
+        node: Any,
+        pushdown: KeyPushdown,
+        outputs: dict[Any, StreamProtocol],
+        join_edges: dict[int, StreamProtocol],
+        observer: ExecutionObserverProtocol,
+    ) -> None:
+        """Execute a source node at its join's turn, restricted to the join's other
+        input's key tuples when they may be pushed (ITL-2256); otherwise whole, as
+        before.
+
+        Args:
+            node: The source node.
+            pushdown: Its join, the join's other input and the key columns.
+            outputs: The retained outputs; the node's own output is put here.
+            join_edges: Where the restricted stream for the join is put, by node id.
+            observer: The run's observer.
+        """
+        from orcapod.core.operators.static_output_pod import at_edge
+        from orcapod.core.streams.base import typed_zero_row_table
+        from orcapod.pipeline.key_demand import key_tuples
+
+        other = at_edge(outputs[pushdown.other])
+        zero_rows = typed_zero_row_table(node)
+        tuples = (
+            None
+            if zero_rows is None
+            else key_tuples(other.as_table(), pushdown.columns, zero_rows.schema)
+        )
+        result = (
+            None
+            if tuples is None
+            else node.execute_restricted_to_keys(
+                pushdown.columns, tuples, observer=observer
+            )
+        )
+        if result is None:
+            outputs[node] = node.execute(observer=observer)
+            return
+        edge, own = result
+        join_edges[id(node)] = edge
+        outputs[node] = own
 
     @staticmethod
     def _release_built_inputs(

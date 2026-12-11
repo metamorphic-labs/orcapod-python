@@ -1,0 +1,619 @@
+"""A job reads a keyed SpiralDB table joined with a small input only at that input's
+key tuples (ITL-2256), and gives exactly what the whole read gives.
+
+The pushdown is an execution detail: every test runs the same job twice, once as it is
+and once with the pushdown turned off (``join_key_pushdown=False``), and compares every
+node's sorted rows (a join promises no row order), the record ids, system tags and
+source info tokens, the content and pipeline hashes, and every stored table. Runs
+against the disk-backed pyspiral fake, on synthetic data.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any, Literal
+
+import pyarrow as pa
+import pyarrow.compute as pc
+import pytest
+
+from orcapod import PipelineJob, function_pod
+from orcapod.core.nodes.source_node import SourceJobNode
+from orcapod.databases import InMemoryArrowDatabase
+from orcapod.databases.spiraldb_keyed import connector as connector_module
+from orcapod.errors import SourceTooLargeError
+from orcapod.pipeline import AsyncPipelineOrchestrator, SyncPipelineOrchestrator
+from orcapod.pipeline import key_demand
+from orcapod.sources import DictSource, SpiralDBTableSource
+from orcapod.types import CacheMode, col
+from tests.test_databases import fake_spiral_sdk as fake
+
+_GROUPS = ("A", "B", "C", "D")
+_TIMES = 6
+_UNITS = 25
+
+
+def _wide_table() -> pa.Table:
+    """A keyed table ``(group, t, unit)`` with two data columns."""
+    rows = [
+        {
+            "group": group,
+            "t": t,
+            "unit": unit,
+            "value": index,
+            "label": f"{group}{t}-{unit}",
+        }
+        for index, (group, t, unit) in enumerate(
+            (g, t, u) for g in _GROUPS for t in range(_TIMES) for u in range(_UNITS)
+        )
+    ]
+    return pa.Table.from_pylist(
+        rows,
+        schema=pa.schema(
+            [
+                pa.field("group", pa.large_string(), False),
+                pa.field("t", pa.int64(), False),
+                pa.field("unit", pa.int64(), False),
+                pa.field("value", pa.int64()),
+                pa.field("label", pa.large_string()),
+            ]
+        ),
+    )
+
+
+_WIDE_ROWS = len(_GROUPS) * _TIMES * _UNITS
+
+
+@pytest.fixture()
+def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """A fake project with ``wide`` keyed ``(group, t, unit)``, and ``units`` and
+    ``counts`` keyed ``(unit, group)`` (the key columns in the other order)."""
+    monkeypatch.setattr(connector_module, "_warned_unrecorded", set())
+    monkeypatch.setattr(fake, "scan_batch_rows", 40)
+    with fake.install(tmp_path / "spiral"):
+        made = fake.ExternalProject("p")
+        wide = _wide_table()
+        units = wide.filter(
+            pc.equal(wide.column("t"), pa.scalar(0, pa.int64()))
+        ).drop_columns("t")
+        made.create_table(
+            "default.wide",
+            key_schema=[wide.schema.field(n) for n in ("group", "t", "unit")],
+        ).write(wide)
+        made.create_table(
+            "default.units",
+            key_schema=[wide.schema.field(n) for n in ("unit", "group")],
+        ).write(units)
+        counts = units.select(["unit", "group", "value"]).rename_columns(
+            ["unit", "group", "count"]
+        )
+        made.create_table(
+            "default.counts",
+            key_schema=[wide.schema.field(n) for n in ("unit", "group")],
+        ).write(counts)
+        fake.migrate(
+            "p", {"wide": wide.schema, "units": units.schema, "counts": counts.schema}
+        )
+        fake.scan_log.clear()
+        yield made
+        fake.scan_log.clear()
+
+
+# The small input: (group, unit) pairs, two data columns, tags in two orders.
+_WANTED = [("A", 3), ("A", 17), ("C", 3), ("D", 24)]
+
+
+def _small(tag_order: tuple[str, str], rows: list[tuple[str, int]] = _WANTED) -> Any:
+    return DictSource(
+        [
+            {"group": g, "unit": u, "weight": float(u) / 2, "note": f"n{g}{u}"}
+            for g, u in rows
+        ],
+        tag_columns=list(tag_order),
+        source_id="small",
+        tag_only_columns=True,
+    )
+
+
+@function_pod(output_keys=("score", "flag"))
+def score(weight: float, note: str) -> tuple[float, bool]:
+    return weight * 3, note.endswith("3")
+
+
+Steps = Callable[[Any], None]
+"""Builds a job's steps over the small input."""
+
+
+def _view(table: str = "wide", **source_args: Any) -> Steps:
+    """The per-unit view: a function's results over the small input, joined with the
+    keyed table (``where``, ``limit`` and the like given to the table source)."""
+
+    def steps(small: Any) -> None:
+        results: Any = score.pod(small, label="results")
+        big = SpiralDBTableSource(
+            "p", table, tag_only_columns=True, max_rows=source_args.get("max_rows")
+        )
+        restrict = source_args.get("restrict")
+        if restrict is not None:
+            big = big.where(restrict)
+        results.join(big, label="view")
+
+    # An operator cache over a restricted source is refused (ITL-1219): no LOG.
+    steps.log = "restrict" not in source_args  # pyright: ignore[reportFunctionMemberAccess]
+    return steps
+
+
+# Columns that hold a time or a random result id: equal in kind, never in value.
+_UNREPEATABLE = {
+    "__recorded_at",
+    "__pod_ts",
+    "__data_id",
+    "__pipeline_record_id",
+    "__pipeline_run_id",
+    "_source_score",
+    "_source_flag",
+}
+
+
+def _sorted_rows(table: pa.Table | None) -> list[tuple[Any, ...]]:
+    """``table``'s sorted rows, with repeatable columns only."""
+    assert table is not None
+    kept = table.drop_columns([c for c in table.column_names if c in _UNREPEATABLE])
+    names = sorted(kept.column_names)
+    return sorted(
+        (tuple((n, _frozen(row[n])) for n in names) for row in kept.to_pylist()),
+        key=repr,
+    )
+
+
+def _frozen(value: Any) -> Any:
+    if isinstance(value, list):
+        return tuple(_frozen(v) for v in value)
+    if isinstance(value, dict):
+        return tuple(sorted((k, _frozen(v)) for k, v in value.items()))
+    return value
+
+
+def _schema(table: pa.Table) -> dict[str, pa.DataType]:
+    return {f.name: f.type for f in table.schema if f.name not in _UNREPEATABLE}
+
+
+Route = Literal["sync", "async", "load_only", "node_run"]
+
+
+def _run(
+    steps: Steps,
+    route: Route,
+    pushdown: bool,
+    tag_order: tuple[str, str],
+    rows: list[tuple[str, int]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> dict[str, Any]:
+    job = PipelineJob(name="j", database=InMemoryArrowDatabase())
+    with job:
+        steps(_small(tag_order, rows))
+    log = InMemoryArrowDatabase()
+    logged = getattr(steps, "log", True)
+    if logged:
+        job.nodes["view"].attach_databases(
+            pipeline_database=log, cache_mode=CacheMode.LOG
+        )
+    fake.scan_log.clear()
+    with monkeypatch.context() as m:
+        if route == "sync":
+            job.run(orchestrator=SyncPipelineOrchestrator(join_key_pushdown=pushdown))
+        elif route == "async":
+            job.run(orchestrator=AsyncPipelineOrchestrator(join_key_pushdown=pushdown))
+        else:
+            if not pushdown:
+                # These routes take the default orchestrator: plan nothing.
+                m.setattr(key_demand, "plan_key_pushdowns", lambda graph, held=(): {})
+            if route == "load_only":
+                # The function's results are stored first; the load-only run then
+                # loads them and joins.
+                job.nodes["results"].run()
+                fake.scan_log.clear()
+                job.run(load_only=True)
+            else:
+                job.nodes["view"].run()
+    scans = list(fake.scan_log)
+    labels = sorted(job.nodes)
+    nodes = {label: job.nodes[label].as_table(all_info=True) for label in labels}
+    database = job.database
+    assert isinstance(database, InMemoryArrowDatabase)
+    return {
+        "scans": scans,
+        "conditions": job.last_run.conditions if job.last_run is not None else None,
+        "source_configs": {
+            label: source.to_config()
+            for label, node in job.nodes.items()
+            if isinstance(node, SourceJobNode)
+            and isinstance(source := node.bound_source, SpiralDBTableSource)
+        },
+        "rows": {label: _sorted_rows(t) for label, t in nodes.items()},
+        "schemas": {label: _schema(t) for label, t in nodes.items()},
+        "hashes": {
+            label: (
+                job.nodes[label].content_hash(),
+                job.nodes[label].pipeline_hash(),
+                job.nodes[label].keys(),
+                job.nodes[label].output_schema(all_info=True),
+            )
+            for label in labels
+        },
+        "stored": {
+            path: _sorted_rows(log.get_all_records(path))
+            for path in sorted(log.list_table_paths())
+        },
+        "job_stored": {
+            path: _sorted_rows(database.get_all_records(path))
+            for path in sorted(database.list_table_paths())
+        },
+    }
+
+
+def _compare(
+    monkeypatch: pytest.MonkeyPatch,
+    steps: Steps,
+    route: Route,
+    tag_order: tuple[str, str] = ("group", "unit"),
+    rows: list[tuple[str, int]] = _WANTED,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Run the job with and without the pushdown; require the same results."""
+    got = _run(steps, route, True, tag_order, rows, monkeypatch)
+    expected = _run(steps, route, False, tag_order, rows, monkeypatch)
+    assert got["rows"] == expected["rows"]
+    assert got["schemas"] == expected["schemas"]
+    assert got["hashes"] == expected["hashes"]
+    assert got["conditions"] == expected["conditions"]
+    assert got["source_configs"] == expected["source_configs"]
+    assert got["stored"] == expected["stored"]
+    if route != "load_only" and getattr(steps, "log", True):
+        assert got["stored"], "the LOG node stores its rows"
+    assert got["job_stored"] == expected["job_stored"]
+    return got, expected
+
+
+ROUTES: list[Route] = ["sync", "async", "load_only", "node_run"]
+TAG_ORDERS = [("group", "unit"), ("unit", "group")]
+
+
+def _expected_view(rows: list[tuple[str, int]]) -> int:
+    return len({r for r in rows}) * _TIMES
+
+
+@pytest.mark.parametrize("route", ROUTES)
+@pytest.mark.parametrize("tag_order", TAG_ORDERS)
+def test_a_join_reads_only_the_small_inputs_keys(
+    project: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    route: Route,
+    tag_order: tuple[str, str],
+) -> None:
+    got, expected = _compare(monkeypatch, _view(), route, tag_order)
+    (scan,) = got["scans"]
+    # The key is (group, t, unit): one point range per wanted group, the units
+    # filtered in the scan, every pair of the two sets matched exactly here.
+    groups = {g for g, _ in _WANTED}
+    units = {u for _, u in _WANTED}
+    assert scan.key_ranges is not None and len(scan.key_ranges) == len(groups)
+    assert scan.range_rows == len(groups) * _TIMES * _UNITS
+    assert scan.rows_read == len(groups) * _TIMES * len(units)
+    assert [s.rows_read for s in expected["scans"]] == [_WIDE_ROWS]
+    assert len(got["rows"]["view"]) == _expected_view(_WANTED)
+    # Only the pairs wanted, never their cross product.
+    pairs = {(dict(r)["group"], dict(r)["unit"]) for r in got["rows"]["view"]}
+    assert pairs == set(_WANTED)
+
+
+@pytest.mark.parametrize("route", ["sync", "async"])
+@pytest.mark.parametrize("tag_order", TAG_ORDERS)
+def test_a_table_keyed_by_the_join_keys_reads_exactly_the_wanted_rows(
+    project: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    route: Route,
+    tag_order: tuple[str, str],
+) -> None:
+    # ``units`` is keyed (unit, group): both join keys form its whole key, in the
+    # other order than the small input's tags.
+    got, expected = _compare(monkeypatch, _view("units"), route, tag_order)
+    (scan,) = got["scans"]
+    assert scan.key_ranges is not None and len(scan.key_ranges) == len(_WANTED)
+    assert scan.rows_read == len(_WANTED)
+    assert [s.rows_read for s in expected["scans"]] == [len(_GROUPS) * _UNITS]
+    assert len(got["rows"]["view"]) == len(_WANTED)
+
+
+@pytest.mark.parametrize("route", ["sync", "async"])
+@pytest.mark.parametrize("limit", ["MAX_KEY_TUPLES", "MAX_KEY_ROWS"])
+def test_more_keys_than_the_threshold_read_the_table_whole(
+    project: Any, monkeypatch: pytest.MonkeyPatch, route: Route, limit: str
+) -> None:
+    monkeypatch.setattr(key_demand, limit, len(_WANTED) - 1)
+    got, _ = _compare(monkeypatch, _view(), route)
+    assert [(s.key_ranges, s.rows_read) for s in got["scans"]] == [(None, _WIDE_ROWS)]
+
+
+@pytest.mark.parametrize("route", ["sync", "async"])
+def test_keys_at_the_threshold_are_pushed(
+    project: Any, monkeypatch: pytest.MonkeyPatch, route: Route
+) -> None:
+    monkeypatch.setattr(key_demand, "MAX_KEY_TUPLES", len(_WANTED))
+    monkeypatch.setattr(key_demand, "MAX_KEY_ROWS", len(_WANTED))
+    got, _ = _compare(monkeypatch, _view(), route)
+    (scan,) = got["scans"]
+    assert scan.key_ranges is not None
+
+
+@pytest.mark.parametrize("route", ["sync", "async"])
+def test_pushdown_preserves_the_sources_row_cap(project: Any, route: Route) -> None:
+    job = PipelineJob(name="capped", database=InMemoryArrowDatabase())
+    with job:
+        _view(max_rows=100)(_small(("group", "unit")))
+    orchestrator_type = (
+        SyncPipelineOrchestrator if route == "sync" else AsyncPipelineOrchestrator
+    )
+    for pushdown in (True, False):
+        with pytest.raises(SourceTooLargeError, match="max_rows=100"):
+            job.run(orchestrator=orchestrator_type(join_key_pushdown=pushdown))
+
+
+@pytest.mark.parametrize("route", ["sync", "async"])
+@pytest.mark.parametrize("tag_order", TAG_ORDERS)
+def test_the_sources_own_restriction_is_combined(
+    project: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    route: Route,
+    tag_order: tuple[str, str],
+) -> None:
+    # The table's own where() keeps groups A and D and the first times: the join
+    # sees its rows only, with or without the pushdown.
+    restrict = col("group").is_in(["A", "D"]) & (col("t") < 3)
+    got, expected = _compare(monkeypatch, _view(restrict=restrict), route, tag_order)
+    (scan,) = got["scans"]
+    (whole,) = expected["scans"]
+    # The table's own restriction alone reads groups A and D at the first times.
+    # With the join's keys, one range per wanted group narrowed by the time range
+    # (ITL-2242 then filters no unit in the scan): never more rows.
+    assert whole.rows_read == 2 * 3 * _UNITS
+    assert scan.key_ranges is not None and len(scan.key_ranges) == 2
+    assert scan.rows_read <= whole.rows_read
+    pairs = {(dict(r)["group"], dict(r)["unit"]) for r in got["rows"]["view"]}
+    assert pairs == {("A", 3), ("A", 17), ("D", 24)}
+    assert len(got["rows"]["view"]) == 3 * 3
+
+
+@pytest.mark.parametrize("route", ["sync", "async"])
+def test_a_source_with_a_limit_is_read_as_before(
+    project: Any, monkeypatch: pytest.MonkeyPatch, route: Route
+) -> None:
+    def steps(small: Any) -> None:
+        results: Any = score.pod(small, label="results")
+        big = SpiralDBTableSource("p", "wide", tag_only_columns=True, limit=200)
+        results.join(big, label="view")
+
+    steps.log = False  # pyright: ignore[reportFunctionMemberAccess]  # a limit is a restriction
+    got, _ = _compare(monkeypatch, steps, route)
+    assert all(s.key_ranges is None for s in got["scans"])
+
+
+@pytest.mark.parametrize("route", ["sync", "async"])
+def test_a_source_with_another_successor_is_read_whole(
+    project: Any, monkeypatch: pytest.MonkeyPatch, route: Route
+) -> None:
+    def steps(small: Any) -> None:
+        results: Any = score.pod(small, label="results")
+        big = SpiralDBTableSource("p", "wide", tag_only_columns=True, max_rows=None)
+        results.join(big, label="view")
+        big.select_tag_columns(["group"], label="groups")
+
+    got, _ = _compare(monkeypatch, steps, route)
+    assert [(s.key_ranges, s.rows_read) for s in got["scans"]] == [(None, _WIDE_ROWS)]
+
+
+@pytest.mark.parametrize("route", ["sync", "async"])
+def test_two_keyed_tables_joined_are_both_read_whole(
+    project: Any, monkeypatch: pytest.MonkeyPatch, route: Route
+) -> None:
+    def steps(small: Any) -> None:
+        score.pod(small, label="results")
+        wide = SpiralDBTableSource("p", "wide", tag_only_columns=True, max_rows=None)
+        counts = SpiralDBTableSource(
+            "p", "counts", tag_only_columns=True, max_rows=None
+        )
+        wide.join(counts, label="view")
+
+    got, _ = _compare(monkeypatch, steps, route)
+    assert sorted(s.rows_read for s in got["scans"]) == sorted(
+        [_WIDE_ROWS, len(_GROUPS) * _UNITS]
+    )
+    assert all(s.key_ranges is None for s in got["scans"])
+
+
+@pytest.mark.parametrize("route", ["sync", "async"])
+def test_an_input_with_no_row_reads_the_table_whole(
+    project: Any, monkeypatch: pytest.MonkeyPatch, route: Route
+) -> None:
+    def steps(small: Any) -> None:
+        results: Any = score.pod(small, label="results")
+        # No unit 99: the filter keeps no row of the small input.
+        empty = results.filter(col("unit") == 99, label="none")
+        big = SpiralDBTableSource("p", "wide", tag_only_columns=True, max_rows=None)
+        empty.join(big, label="view")
+
+    steps.log = False  # pyright: ignore[reportFunctionMemberAccess]  # nothing to store
+    got, _ = _compare(monkeypatch, steps, route)
+    assert got["rows"]["view"] == []
+    assert [s.key_ranges for s in got["scans"]] == [None]
+
+
+@pytest.mark.parametrize("route", ["sync", "async"])
+def test_a_restricted_scan_with_no_matching_rows(
+    project: Any, monkeypatch: pytest.MonkeyPatch, route: Route
+) -> None:
+    got, _ = _compare(
+        monkeypatch, _view(restrict=col("t") < 3), route, rows=[("Z", 3), ("Z", 17)]
+    )
+    assert got["rows"]["view"] == []
+    (scan,) = got["scans"]
+    assert scan.key_ranges is not None and scan.rows_read == 0
+
+
+@pytest.mark.parametrize("route", ["sync", "async"])
+def test_a_join_over_stored_results_of_another_job(
+    project: Any, monkeypatch: pytest.MonkeyPatch, route: Route
+) -> None:
+    """The per-unit view over another job's stored function results
+    (``node.as_source()``): the stored results are the small input."""
+    database = InMemoryArrowDatabase()
+    first = PipelineJob(name="first", database=database)
+    with first:
+        score.pod(_small(("unit", "group")), label="results")
+    first.run()
+    stored = first.nodes["results"].as_source()
+
+    def steps(small: Any) -> None:
+        big = SpiralDBTableSource("p", "wide", tag_only_columns=True, max_rows=None)
+        stored.join(big, label="view")
+
+    got, _ = _compare(monkeypatch, steps, route)
+    (scan,) = got["scans"]
+    assert scan.key_ranges is not None
+    assert len(got["rows"]["view"]) == _expected_view(_WANTED)
+
+
+def test_the_switch_is_an_orchestrator_argument(
+    project: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Off on either orchestrator: the table is read whole (the comparisons above
+    # turn it off the same way); on by default.
+    assert SyncPipelineOrchestrator()._join_key_pushdown is True  # pyright: ignore[reportPrivateUsage]
+    assert AsyncPipelineOrchestrator()._join_key_pushdown is True  # pyright: ignore[reportPrivateUsage]
+    for route in ("sync", "async"):
+        off = _run(_view(), route, False, ("group", "unit"), _WANTED, monkeypatch)
+        assert [(s.key_ranges, s.rows_read) for s in off["scans"]] == [
+            (None, _WIDE_ROWS)
+        ]
+
+
+def test_the_source_nodes_own_output_is_its_whole_read(project: Any) -> None:
+    """The source node's output in the run's result is the whole table, read when
+    first read; the join alone received the restricted rows."""
+    results: list[Any] = []
+
+    class Keeping(SyncPipelineOrchestrator):
+        def run(self, graph: Any, **kwargs: Any) -> Any:  # pyright: ignore[reportImplicitOverride, reportIncompatibleMethodOverride]
+            result = super().run(graph, **kwargs)
+            results.append(result)
+            return result
+
+    job = PipelineJob(name="j", database=InMemoryArrowDatabase())
+    with job:
+        _view()(_small(("group", "unit")))
+    fake.scan_log.clear()
+    job.run(orchestrator=Keeping())
+    assert [s.key_ranges is not None for s in fake.scan_log] == [True]
+    (result,) = results
+    (source,) = [
+        n
+        for n in result.node_outputs
+        if isinstance(n, SourceJobNode)
+        and isinstance(n.bound_source, SpiralDBTableSource)
+    ]
+    whole = result.node_outputs[source].as_table()
+    assert whole.num_rows == _WIDE_ROWS
+    assert [s.key_ranges is not None for s in fake.scan_log] == [True, False]
+
+
+@pytest.mark.parametrize(
+    ("arrow_type", "pushed"),
+    [
+        (pa.int8(), True),
+        (pa.uint64(), True),
+        (pa.large_string(), True),
+        (pa.string(), True),
+        (pa.binary(), True),
+        (pa.bool_(), True),
+        (pa.date32(), True),
+        (pa.timestamp("us", tz="UTC"), True),
+        (pa.timestamp("ns", tz="UTC"), False),
+        (pa.float64(), False),
+        (pa.float32(), False),
+        (pa.date64(), False),
+        (pa.large_list(pa.int64()), False),
+        (pa.struct([("a", pa.int64())]), False),
+    ],
+)
+def test_only_exactly_matched_key_types_are_pushed(
+    arrow_type: pa.DataType, pushed: bool
+) -> None:
+    assert key_demand.exact_key_type(arrow_type) is pushed
+
+
+def test_key_tuples_leave_out_nulls_and_repeats_in_any_column_order() -> None:
+    table = pa.table(
+        {
+            "unit": pa.array([3, 3, None, 17, 3], pa.int64()),
+            "group": pa.array(["A", "A", "B", None, "C"], pa.large_string()),
+            "x": [1.0, 2.0, 3.0, 4.0, 5.0],
+        }
+    )
+    schema = pa.schema([("group", pa.large_string()), ("unit", pa.int64())])
+    tuples = key_demand.key_tuples(table, ("group", "unit"), schema)
+    assert tuples is not None and sorted(tuples) == [("A", 3), ("C", 3)]
+    reordered = table.select(["x", "group", "unit"])
+    again = key_demand.key_tuples(reordered, ("group", "unit"), schema)
+    assert again is not None and sorted(again) == sorted(tuples)
+    # Every row holds a null: nothing to push.
+    nulls = table.filter(pc.is_null(table.column("group")))
+    assert key_demand.key_tuples(nulls, ("group", "unit"), schema) is None
+    # A key of another type than the source's: the join decides, as before.
+    other = pa.schema([("group", pa.large_string()), ("unit", pa.int32())])
+    assert key_demand.key_tuples(table, ("group", "unit"), other) is None
+
+
+def test_a_key_restricted_read_joins_the_scans_small_batches(project: Any) -> None:
+    """The scan gives one batch per key range; the restricted copy hands them on as
+    batches of up to ``batch_rows`` rows (each batch pays a read's per-batch work
+    once), with the same rows in the same order."""
+    source = SpiralDBTableSource(
+        "p", "units", tag_only_columns=True, batch_rows=3, max_rows=None
+    )
+    tuples = [(unit, group) for group, unit in _WANTED]
+    restricted = source.restricted_to_keys(("unit", "group"), tuples)
+    assert restricted is not None
+    streams = list(restricted.snapshot_batch_streams())
+    # Four key ranges, one row each: two batches of up to three rows, not four.
+    assert [s.as_table().num_rows for s in streams] == [3, 1]
+    joined = pa.concat_tables([s.as_table(all_info=True) for s in streams])
+    whole = source.as_table(all_info=True)
+    keep = [
+        (group, unit) in set(_WANTED)
+        for group, unit in zip(
+            whole.column("group").to_pylist(),
+            whole.column("unit").to_pylist(),
+            strict=True,
+        )
+    ]
+    assert _sorted_rows(joined) == _sorted_rows(whole.filter(pa.array(keep)))
+    # The source's own reads keep the scan's batches.
+    assert source._coalesce_batches is False  # pyright: ignore[reportPrivateUsage]
+
+
+def test_only_a_restrictable_source_answers_restricted_to_keys(project: Any) -> None:
+    small = _small(("group", "unit"))
+    assert small.restricted_to_keys(("group", "unit"), _WANTED) is None
+    limited = SpiralDBTableSource("p", "wide", tag_only_columns=True, limit=5)
+    assert limited.restricted_to_keys(("group", "unit"), _WANTED) is None
+    source = SpiralDBTableSource("p", "wide", tag_only_columns=True, max_rows=None)
+    assert source.restricted_to_keys(("group", "unit"), []) is None
+    # A value where() refuses (not of the column's type): read whole.
+    assert source.restricted_to_keys(("group", "unit"), [("A", "3")]) is None
+    one = source.restricted_to_keys(("group",), [("A",), ("C",)])
+    assert one is not None
+    assert set(one.as_table().column("group").to_pylist()) == {"A", "C"}
+    # The restriction is the copy's alone.
+    assert source.condition.is_empty
+    assert one.content_hash() == source.content_hash()
+    assert one.source_id == source.source_id

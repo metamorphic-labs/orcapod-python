@@ -21,6 +21,7 @@ from collections.abc import (
     AsyncIterator,
     Callable,
     Collection,
+    Generator,
     Iterator,
     Mapping,
     Sequence,
@@ -1572,12 +1573,25 @@ class SourceNodeBase(TraceableBase, IdentityChainsMixin, ABC):
         """
         return None
 
+    def restricted_batches(
+        self, columns: Sequence[str], rows: Collection[tuple[object, ...]]
+    ) -> tuple[Iterator[StreamProtocol], WholeRead] | None:
+        """This node's rows restricted to the key tuples ``rows`` of ``columns``, in
+        batches, and its whole read (ITL-2256), or ``None``: read whole.
+
+        ``None`` here: a node that carries no data of its own is read whole. A bound
+        job node whose source restricts itself reads only those rows.
+        """
+        return None
+
     async def async_execute(
         self,
         output: "WritableChannel[tuple[TagProtocol, DataProtocol]]",
         *,
         observer: ExecutionObserverProtocol | None = None,
         read_columns: Collection[str] | None = None,
+        key_restriction: tuple[Sequence[str], Collection[tuple[object, ...]]]
+        | None = None,
     ) -> StreamProtocol | None:
         """Push all (tag, data) pairs to the output channel.
 
@@ -1593,6 +1607,11 @@ class SourceNodeBase(TraceableBase, IdentityChainsMixin, ABC):
                 without the unread data columns, which every successor drops. They
                 are read and sent batch by batch, off the event loop, as the whole
                 read's are (``async_iter_data``).
+            key_restriction: The key columns and the key tuples the node's one
+                successor, a join, can match (``pipeline.key_demand``, ITL-2256): a
+                source that can restrict its read sends only the rows whose key
+                columns hold one of the tuples, batch by batch, off the event loop.
+                Not given with ``read_columns``.
 
         Returns:
             The node's whole output when the rows sent are a narrowed read's (main's
@@ -1614,7 +1633,19 @@ class SourceNodeBase(TraceableBase, IdentityChainsMixin, ABC):
                 observer.on_node_start(node_label, node_hash)
             projected = None
             whole: StreamProtocol | None = None
-            if read_columns is not None:
+            if key_restriction is not None:
+                key_columns, key_rows = key_restriction
+                restricted = await asyncio.to_thread(
+                    self.restricted_batches, key_columns, key_rows
+                )
+                if restricted is not None:
+                    restricted_streams, restricted_whole = restricted
+                    bindings = capture_output_bindings(self)
+                    _ = await _send_batches(restricted_streams, output)
+                    # The node's output is its whole read, never the restricted rows
+                    # its successor received.
+                    whole = rows_on_read_of(self, restricted_whole, bindings=bindings)
+            elif read_columns is not None:
                 bindings = capture_output_bindings(self)
                 projected = await asyncio.to_thread(
                     self._projected_batches, read_columns, bindings
@@ -1629,7 +1660,7 @@ class SourceNodeBase(TraceableBase, IdentityChainsMixin, ABC):
                         whole = rows_on_read_of(
                             self, whole_read(sent), bindings=bindings
                         )
-            if projected is None:
+            if projected is None and whole is None:
                 async for tag, data in self.async_iter_data():
                     await output.send((tag, data))
             if observer is not None:
@@ -2725,6 +2756,153 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
 
         return streams, lambda num_rows: WholeRead(whole, None, keys, num_rows)
 
+    def _key_restricted_snapshot(
+        self, columns: Sequence[str], rows: Collection[tuple[object, ...]]
+    ) -> tuple[SourceProtocol, SourceProtocol, SourceProtocol, pa.Table] | None:
+        """The bound source, its snapshot, the snapshot restricted to ``rows`` of
+        ``columns`` and its zero-row table (ITL-2256), or ``None``: read whole.
+
+        Only where a projected read could be made (``_projection_snapshot``: the table
+        route, no declared form, the node's data context, a pinned version), and the
+        snapshot restricts itself (``SourceProtocol.restricted_to_keys``).
+        """
+        found = self._projection_snapshot()
+        if found is None:
+            return None
+        source, snapshot, zero_rows = found
+        restricted = snapshot.restricted_to_keys(columns, rows)
+        if restricted is None:
+            return None
+        return source, snapshot, restricted, zero_rows
+
+    def execute_restricted_to_keys(
+        self,
+        columns: Sequence[str],
+        rows: Collection[tuple[object, ...]],
+        *,
+        observer: ExecutionObserverProtocol | None = None,
+    ) -> tuple[StreamProtocol, StreamProtocol] | None:
+        """Read this node's source restricted to the key tuples ``rows`` (ITL-2256).
+
+        Asked by the sync orchestrator for a source node whose one successor is a join
+        (``pipeline.key_demand``), once the join's other input is complete: the join
+        gets only the rows whose ``columns`` hold one of ``rows``, the only rows it can
+        match. Those rows are this node's rows, unchanged, through the same F as the
+        whole read. The node's own output is still its whole read, made from the same
+        snapshot when its rows are first read (``whole_on_read``). An execution
+        detail: no hash, schema, record id or stored row depends on it.
+
+        Args:
+            columns: The key columns, in the order of each tuple's values.
+            rows: The key tuples.
+            observer: Optional execution observer.
+
+        Returns:
+            The stream for the join and the node's own output, or ``None`` (nothing
+            read, no observer event): the caller executes the node as before.
+        """
+        from orcapod.core.operators.static_output_pod import (
+            RowBuiltFormUnavailable,
+            StaticOutputOperatorPod,
+            at_edge,
+            rows_on_read,
+            whole_on_read,
+        )
+        from orcapod.core.output_bindings import capture_output_bindings
+        from orcapod.core.streams.arrow_table_stream import ArrowTableStream, WholeRead
+
+        found = self._key_restricted_snapshot(columns, rows)
+        if found is None:
+            return None
+        source, snapshot, restricted, zero_rows = found
+        bindings = capture_output_bindings(self)
+        node_label = self.label
+        node_hash = graph_hash(self).to_string()
+        if observer is not None:
+            observer.on_node_start(node_label, node_hash)
+        try:
+            table = restricted.as_table(columns=ZERO_ROW_INPUT_COLUMNS)
+            edge: StreamProtocol | None = None
+            if system_tags_as_rows_give(table):
+                try:
+                    edge = StaticOutputOperatorPod._output_stream(  # pyright: ignore[reportPrivateUsage]  # F and the identity, as the whole read
+                        table,
+                        keys_of_rows(table, source.keys()),
+                        self,
+                        bindings=bindings,
+                    )
+                except RowBuiltFormUnavailable:
+                    edge = None
+            if edge is None:
+                # The rows decide, as the whole read's do (``_whole_output_of``).
+                edge = at_edge(
+                    rows_on_read(list(restricted.iter_data()), self, bindings=bindings)
+                )
+        finally:
+            _close_copy(restricted)
+
+        def whole() -> ArrowTableStream:
+            # The whole read, of the snapshot the restricted rows were read from.
+            stream = at_edge(self._whole_output_of(snapshot, bindings))
+            assert isinstance(stream, ArrowTableStream)
+            return stream
+
+        own = whole_on_read(
+            self,
+            WholeRead(whole, None, keys_of_rows(zero_rows, source.keys()), None),
+            bindings=bindings,
+        )
+        if observer is not None:
+            observer.on_node_end(node_label, node_hash)
+        return edge, own
+
+    def restricted_batches(
+        self, columns: Sequence[str], rows: Collection[tuple[object, ...]]
+    ) -> tuple[Iterator[StreamProtocol], WholeRead] | None:
+        """This node's source restricted to the key tuples ``rows``, in batches, and
+        the node's whole read (ITL-2256); ``None``: read whole.
+
+        The async route's form of ``execute_restricted_to_keys``: the restricted
+        snapshot's batch streams, read as they are asked for, and the node's whole
+        read (``WholeRead``) of the same snapshot, made when its rows are first read.
+        The restricted copy is closed when the streams end or are closed.
+
+        Args:
+            columns: The key columns, in the order of each tuple's values.
+            rows: The key tuples.
+        """
+        from orcapod.core.operators.static_output_pod import at_edge
+        from orcapod.core.output_bindings import capture_output_bindings
+        from orcapod.core.streams.arrow_table_stream import ArrowTableStream, WholeRead
+
+        found = self._key_restricted_snapshot(columns, rows)
+        if found is None:
+            return None
+        source, snapshot, restricted, zero_rows = found
+        streams = restricted.snapshot_batch_streams()
+        if streams is None:
+            _close_copy(restricted)
+            return None
+        bindings = capture_output_bindings(self)
+
+        def whole() -> ArrowTableStream:
+            stream = at_edge(self._whole_output_of(snapshot, bindings))
+            assert isinstance(stream, ArrowTableStream)
+            return stream
+
+        def closing() -> Generator[StreamProtocol, None, None]:
+            try:
+                yield from streams
+            finally:
+                close = getattr(streams, "close", None)
+                if close is not None:
+                    close()
+                _close_copy(restricted)
+
+        return closing(), WholeRead(
+            whole, None, keys_of_rows(zero_rows, source.keys()), None
+        )
+
     def region_snapshot_batches(self) -> Iterator[StreamProtocol] | None:
         """The bound source's snapshot batch streams, asked when a job's async run
         decides this node's route (ITL-1347, stage 5a), or ``None``.
@@ -3195,6 +3373,14 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
         )
         node._take_saved_state_of(self)
         return node
+
+
+def _close_copy(source: object) -> None:
+    """Close a source copy made for one read (a key-restricted read, ITL-2256), when
+    its kind holds a connection; a kind without ``close`` holds nothing to close."""
+    close = getattr(source, "close", None)
+    if close is not None:
+        close()
 
 
 async def _send_batches(

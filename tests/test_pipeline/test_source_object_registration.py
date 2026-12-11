@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
-from collections.abc import Collection, Iterable, Iterator
+from collections.abc import Collection, Iterable, Iterator, Sequence
 from pathlib import Path
 from typing import Any, cast
 
@@ -1583,6 +1583,11 @@ def test_live_derived_source_refuses_a_wrapped_foreign_slot(
             return None
 
         def pinned_snapshot(self) -> SourceProtocol | None:
+            return None
+
+        def restricted_to_keys(
+            self, columns: Sequence[str], rows: Collection[tuple[object, ...]]
+        ) -> SourceProtocol | None:
             return None
 
         def snapshot_batch_streams(self) -> Iterator[StreamProtocol] | None:

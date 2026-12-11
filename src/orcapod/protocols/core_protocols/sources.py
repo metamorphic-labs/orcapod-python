@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Collection, Iterator
+from collections.abc import Collection, Iterator, Sequence
 from typing import TYPE_CHECKING, Any, Protocol, TypeVar, runtime_checkable
 
 from orcapod.protocols.core_protocols.streams import StreamProtocol
@@ -94,6 +94,23 @@ class SourceProtocol(StreamProtocol, Protocol):
         A job reads a source node's source with fewer columns (``projected_table``)
         only from such a snapshot, and reads its whole rows, when asked, from the same
         snapshot: both are of the version the run used (ITL-1798).
+        """
+        ...
+
+    def restricted_to_keys(
+        self, columns: Sequence[str], rows: Collection[tuple[object, ...]]
+    ) -> SourceProtocol | None:
+        """A source that reads only this source's rows whose ``columns`` hold one of
+        ``rows``, or ``None`` when this kind cannot read fewer rows that way.
+
+        Asked by a job for the larger input of a join (ITL-2256): the join's other
+        input gives the key tuples a row must have to be matched, and the job reads
+        only those rows for the join. Each tuple holds one value per column, in the
+        order of ``columns``. The rows read are rows of this source, unchanged (values,
+        record ids, system tags, source info tokens); the restriction is an execution
+        detail, in no hash, saved config, ``condition`` or run summary. A kind answers
+        only when every row it reads keeps its record id under the restriction (key
+        columns, never the position) and it preserves the original read's row bounds.
         """
         ...
 

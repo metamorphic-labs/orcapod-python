@@ -5,7 +5,7 @@ import contextvars
 import os
 import re
 import warnings
-from collections.abc import Callable, Collection, Iterator, Mapping
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar, TypeVar, cast
 
@@ -561,6 +561,19 @@ class RootSource(StreamBase):
         Returns:
             ``None``: this kind keeps no version. ``SpiralDBTableSource`` returns a
             copy at its pinned version.
+        """
+        return None
+
+    def restricted_to_keys(
+        self, columns: Sequence[str], rows: Collection[tuple[object, ...]]
+    ) -> "SourceProtocol | None":
+        """A source reading only the rows whose ``columns`` hold one of ``rows``.
+
+        See ``SourceProtocol.restricted_to_keys`` (ITL-2256).
+
+        Returns:
+            ``None``: this kind reads every row. ``SpiralDBTableSource`` returns a
+            copy restricted to the tuples.
         """
         return None
 

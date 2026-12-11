@@ -880,7 +880,7 @@ from orcapod.sources import SpiralDBTableSource
 from orcapod.types import cols
 
 # A keyed table with the columns probe, timestamp, unit_id and spike_count.
-units = SpiralDBTableSource("my-project-123456", "unit_activity", dataset="my_dataset")
+units = SpiralDBTableSource("my-project-123456", "unit_activity", max_rows=None)
 wanted = units.where(cols("probe", "unit_id").is_in({("A", 5), ("A", 9), ("B", 12)}))
 ```
 
@@ -903,6 +903,40 @@ or they exceed the scan's shared budget of 512 membership equalities. Either way
 values as stored (dates and timestamps by their stored counts), before any `limit`. Only `SpiralDBTableSource.where`
 takes this form; `filter` refuses it. Conditions
 joined by `|` are not taken (a follow-up may add them).
+
+**A join in a job reads only the keys it can match.** A view that joins a small input (a
+node's results for a few units, a short list of probes) with a large keyed table would read
+every row of the table, although only the rows whose join keys the small input holds can
+be matched. In a job, the table is instead read after the small input is complete, with
+`cols(...).is_in(...)` over the small input's key tuples:
+
+<!-- docs-test: skip -->
+```python
+import orcapod as op
+from orcapod.sources import SpiralDBTableSource
+
+units = SpiralDBTableSource("my-project-123456", "unit_activity", dataset="my_dataset")
+job = op.PipelineJob(name="views", database=op.databases.InMemoryArrowDatabase())
+with job:
+    results = summarize.pod(probes, label="results")  # a few (probe, unit_id) rows
+    results.join(units, label="view")
+job.run()  # reads only the units' rows of the probes and units in `results`
+```
+
+The join's rows, record ids, system tags, source info tokens, hashes and stored rows are
+exactly those of a whole read; only the order the join's rows come out in can differ (a join
+promises no row order: sort its table, or compare rows as a set). The restriction is an
+execution detail. It appears in no hash, saved job, `condition` of the source or
+`RunSummary`, and it is combined with the table's own `where()`. The table node's own output
+is still the whole table, read only if it is read. A job pushes the keys only in this case:
+a `SpiralDBTableSource` with `max_rows=None` and no `limit` whose one consumer is a
+`Join` of two inputs,
+joined on tag columns that are all integers, strings, binary values, booleans, dates or
+microsecond timestamps (never floats, whose `0.0` and `-0.0` a join matches), and a small
+input of at most 65,536 rows with at most 256 distinct key tuples. In every other case,
+the table is read whole, as before. To rule it out when diagnosing, turn it off on the
+orchestrator: `job.run(orchestrator=op.SyncPipelineOrchestrator(join_key_pushdown=False))`
+(or `AsyncPipelineOrchestrator(join_key_pushdown=False)`).
 
 Use `filter` for float ranges. Orcapod evaluates `filter` after the read, treating `0.0` and
 `-0.0` as equal and all NaNs as one value ordered after every number. `where` pushes the
