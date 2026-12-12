@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import typer
 
+from orcapod.cli.migrate_node_hash import migrate_node_hash
 from orcapod.cli.warm_cache import warm_cache
 
 app = typer.Typer(
@@ -23,3 +24,4 @@ def _main() -> None:
 
 
 app.command("warm-cache")(warm_cache)
+app.command("migrate-node-hash")(migrate_node_hash)

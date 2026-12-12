@@ -1,0 +1,402 @@
+{
+  "orcapod_pipeline_job_version": "0.4.0",
+  "orcapod_version": "0.4.0rc14.dev57+gb48bda32c",
+  "run": {
+    "run_id": "e66be616c9e444e2",
+    "status": "complete",
+    "unbound_sources": [],
+    "node_job_content_hashes": {
+      "fn": "content_hash_v1:dc6134928afc57ac8eb422a2a542f4927f810388060bbbb838f1d4f9c29ed05a",
+      "sel": "content_hash_v1:390a05eb423d59e255db5ed6ec5b656b8253a8c17a20eaa4066318a5de4c0597",
+      "fn2": "content_hash_v1:a7889ff80d430a623c099fe565f6fb8b27777499ecf5baea25f52e850795d74a",
+      "keep": "content_hash_v1:cf03b3b43b12a0b3dbd7ff30f615d7d332b2a5ed894c83faef2b541a65cb8c55",
+      "drop": "content_hash_v1:c0a7469c5f1ddf93908ac43abe7be8c42494aabee1b63f2e3cbbaa3693517bca"
+    },
+    "expected_rows": {
+      "fn": 3,
+      "sel": 3,
+      "fn2": 3,
+      "keep": 3,
+      "drop": 0
+    }
+  },
+  "pipeline": {
+    "orcapod_pipeline_version": "0.4.0",
+    "orcapod_version": "0.4.0rc14.dev57+gb48bda32c",
+    "pipeline": {
+      "name": [
+        "shared"
+      ]
+    },
+    "nodes": {
+      "node_hash_v1:3c4d442986a8c7f1bcf3795d649fb9064283ae6b3795d3263b3ee7b8c8be3b5a": {
+        "node_type": "source",
+        "label": "a",
+        "content_hash": "node_hash_v1:3c4d442986a8c7f1bcf3795d649fb9064283ae6b3795d3263b3ee7b8c8be3b5a",
+        "pipeline_hash": "semantic_v1:800bb0fd7073552fc398a70deeee9650247fc3e5197067884db3166da29d2fea",
+        "output_schema": {
+          "tag": {
+            "subject": "large_string",
+            "session": "int64"
+          },
+          "data": {
+            "x": "int64",
+            "w": "double",
+            "label": "large_string"
+          },
+          "nullable": {
+            "tag": [],
+            "data": []
+          }
+        },
+        "node_uri": [
+          "source_node",
+          "a"
+        ],
+        "data_context_key": "std:v1:default",
+        "config": null,
+        "source_config": {
+          "source_type": "node",
+          "name": "a",
+          "tag_schema": {
+            "subject": "large_string",
+            "session": "int64"
+          },
+          "data_schema": {
+            "x": "int64",
+            "w": "double",
+            "label": "large_string"
+          },
+          "nullable": {
+            "tag": [],
+            "data": []
+          }
+        },
+        "reconstructable": true
+      },
+      "node_hash_v1:b81edae3dd2461115bf470e146c9a6fc9cf7a31affc9c584bde92ddbde6671c3": {
+        "node_type": "function",
+        "label": "fn",
+        "content_hash": "node_hash_v1:b81edae3dd2461115bf470e146c9a6fc9cf7a31affc9c584bde92ddbde6671c3",
+        "pipeline_hash": "semantic_v1:a053b36b48abdd3a90e1c52a030010086d234109a4ca570adf802a771e857441",
+        "output_schema": {
+          "tag": {
+            "subject": "large_string",
+            "session": "int64"
+          },
+          "data": {
+            "total": "double",
+            "scaled": "double"
+          },
+          "nullable": {
+            "tag": [],
+            "data": []
+          }
+        },
+        "node_uri": [
+          "combine",
+          "eddaaa288d538a1b70c8eb36bb9607548cf88a2ef734ea9b98cbc691b1a89fd5",
+          "v0",
+          "python.function.v1"
+        ],
+        "data_context_key": "std:v1:default",
+        "config": null,
+        "function_config": {
+          "uri": [
+            "combine",
+            "eddaaa288d538a1b70c8eb36bb9607548cf88a2ef734ea9b98cbc691b1a89fd5",
+            "v0",
+            "python.function.v1"
+          ],
+          "data_function": {
+            "data_function_type_id": "python.function.v1",
+            "uri": [
+              "combine",
+              "eddaaa288d538a1b70c8eb36bb9607548cf88a2ef734ea9b98cbc691b1a89fd5",
+              "v0",
+              "python.function.v1"
+            ],
+            "config": {
+              "module_path": "tests.test_pipeline.node_hash_migration_scenario",
+              "callable_name": "combine",
+              "function_name": "combine",
+              "version": "v0.0",
+              "input_data_schema": {
+                "x": "<class 'int'>",
+                "w": "<class 'float'>",
+                "label": "<class 'str'>"
+              },
+              "output_data_schema": {
+                "total": "<class 'float'>",
+                "scaled": "<class 'float'>"
+              },
+              "schema_overrides": {
+                "input": {},
+                "output": {}
+              },
+              "output_keys": [
+                "total",
+                "scaled"
+              ]
+            }
+          },
+          "pod_config": null,
+          "ctx_arg_name": null
+        },
+        "table_scope": "pipeline_hash",
+        "fall_through_tags": [],
+        "ephemeral": false
+      },
+      "node_hash_v1:01579e170260305575faa8289ac5c80a0bc5e8569166c178ab86c504fd7746d4": {
+        "node_type": "operator",
+        "label": "sel",
+        "content_hash": "node_hash_v1:01579e170260305575faa8289ac5c80a0bc5e8569166c178ab86c504fd7746d4",
+        "pipeline_hash": "semantic_v1:a5b42fb16b65893f23b97e2ba736245e1948ca5934918a794fba7a6712c354dd",
+        "output_schema": {
+          "tag": {
+            "subject": "large_string",
+            "session": "int64"
+          },
+          "data": {
+            "total": "double"
+          },
+          "nullable": {
+            "tag": [],
+            "data": []
+          }
+        },
+        "node_uri": [
+          "SelectDataColumns",
+          "973debf9ffb1189cf2002f494802ed0ee27776ec6fbb5aa222872d66bb40f7db"
+        ],
+        "data_context_key": "std:v1:default",
+        "config": null,
+        "inputs": [
+          "node_hash_v1:b81edae3dd2461115bf470e146c9a6fc9cf7a31affc9c584bde92ddbde6671c3"
+        ],
+        "operator_config": {
+          "class_name": "SelectDataColumns",
+          "module_path": "orcapod.core.operators.column_selection",
+          "config": {
+            "columns": [
+              "total"
+            ],
+            "strict": true
+          }
+        },
+        "table_scope": "pipeline_hash"
+      },
+      "node_hash_v1:9c44ee2e3cc92114f233fbb5b4597bdfb6f10b51291e948dccdafdb755185218": {
+        "node_type": "function",
+        "label": "fn2",
+        "content_hash": "node_hash_v1:9c44ee2e3cc92114f233fbb5b4597bdfb6f10b51291e948dccdafdb755185218",
+        "pipeline_hash": "semantic_v1:6203ba933a6d13ba8a731dda35239234b23aa6fa82318590b13d3e68953857a1",
+        "output_schema": {
+          "tag": {
+            "subject": "large_string",
+            "session": "int64"
+          },
+          "data": {
+            "doubled": "double"
+          },
+          "nullable": {
+            "tag": [],
+            "data": []
+          }
+        },
+        "node_uri": [
+          "double",
+          "f741c0fb382f2f9961ea9abbb8fd5fad30eee802c3885b8e54ee267733232525",
+          "v0",
+          "python.function.v1"
+        ],
+        "data_context_key": "std:v1:default",
+        "config": null,
+        "function_config": {
+          "uri": [
+            "double",
+            "f741c0fb382f2f9961ea9abbb8fd5fad30eee802c3885b8e54ee267733232525",
+            "v0",
+            "python.function.v1"
+          ],
+          "data_function": {
+            "data_function_type_id": "python.function.v1",
+            "uri": [
+              "double",
+              "f741c0fb382f2f9961ea9abbb8fd5fad30eee802c3885b8e54ee267733232525",
+              "v0",
+              "python.function.v1"
+            ],
+            "config": {
+              "module_path": "tests.test_pipeline.node_hash_migration_scenario",
+              "callable_name": "double",
+              "function_name": "double",
+              "version": "v0.0",
+              "input_data_schema": {
+                "total": "<class 'float'>"
+              },
+              "output_data_schema": {
+                "doubled": "<class 'float'>"
+              },
+              "schema_overrides": {
+                "input": {},
+                "output": {}
+              },
+              "output_keys": [
+                "doubled"
+              ]
+            }
+          },
+          "pod_config": null,
+          "ctx_arg_name": null
+        },
+        "table_scope": "pipeline_hash",
+        "fall_through_tags": [],
+        "ephemeral": false
+      },
+      "node_hash_v1:c6b282e9050c48669f4f089fa191cb1a0e8aaaf5d5a200388f87bb526fa5ba7a": {
+        "node_type": "operator",
+        "label": "keep",
+        "content_hash": "node_hash_v1:c6b282e9050c48669f4f089fa191cb1a0e8aaaf5d5a200388f87bb526fa5ba7a",
+        "pipeline_hash": "semantic_v1:b2ccaf40690831582ec9880a878336ad6e83e2a466dcbb919f4437627862698e",
+        "output_schema": {
+          "tag": {
+            "subject": "large_string",
+            "session": "int64"
+          },
+          "data": {
+            "total": "double",
+            "scaled": "double"
+          },
+          "nullable": {
+            "tag": [],
+            "data": []
+          }
+        },
+        "node_uri": [
+          "SelectDataColumns",
+          "3c931e57240fe2f133aa49cb86a31ce64fd679a19ee2165d284382315607d089"
+        ],
+        "data_context_key": "std:v1:default",
+        "config": null,
+        "inputs": [
+          "node_hash_v1:b81edae3dd2461115bf470e146c9a6fc9cf7a31affc9c584bde92ddbde6671c3"
+        ],
+        "operator_config": {
+          "class_name": "SelectDataColumns",
+          "module_path": "orcapod.core.operators.column_selection",
+          "config": {
+            "columns": [
+              "scaled",
+              "total"
+            ],
+            "strict": true
+          }
+        },
+        "table_scope": "pipeline_hash"
+      },
+      "node_hash_v1:14399c3998c6eeb5be26d14ca801c217c7395b8c781d998b5ea7afafab208037": {
+        "node_type": "operator",
+        "label": "drop",
+        "content_hash": "node_hash_v1:14399c3998c6eeb5be26d14ca801c217c7395b8c781d998b5ea7afafab208037",
+        "pipeline_hash": "semantic_v1:81327ac2614a8709b553dd4e6bb13b3628db672822f59a5659bf7aba00e662c6",
+        "output_schema": {
+          "tag": {
+            "subject": "large_string",
+            "session": "int64"
+          },
+          "data": {
+            "total": "double"
+          },
+          "nullable": {
+            "tag": [],
+            "data": []
+          }
+        },
+        "node_uri": [
+          "DropDataColumns",
+          "9d24d0c8e6f4be7113490852c50f17d26e11ebfb64b758664c750c10f38ab41f"
+        ],
+        "data_context_key": "std:v1:default",
+        "config": null,
+        "inputs": [
+          "node_hash_v1:c6b282e9050c48669f4f089fa191cb1a0e8aaaf5d5a200388f87bb526fa5ba7a"
+        ],
+        "operator_config": {
+          "class_name": "DropDataColumns",
+          "module_path": "orcapod.core.operators.column_selection",
+          "config": {
+            "columns": [
+              "scaled"
+            ],
+            "strict": true
+          }
+        },
+        "table_scope": "pipeline_hash"
+      }
+    },
+    "edges": [
+      [
+        "node_hash_v1:01579e170260305575faa8289ac5c80a0bc5e8569166c178ab86c504fd7746d4",
+        "node_hash_v1:9c44ee2e3cc92114f233fbb5b4597bdfb6f10b51291e948dccdafdb755185218"
+      ],
+      [
+        "node_hash_v1:3c4d442986a8c7f1bcf3795d649fb9064283ae6b3795d3263b3ee7b8c8be3b5a",
+        "node_hash_v1:b81edae3dd2461115bf470e146c9a6fc9cf7a31affc9c584bde92ddbde6671c3"
+      ],
+      [
+        "node_hash_v1:b81edae3dd2461115bf470e146c9a6fc9cf7a31affc9c584bde92ddbde6671c3",
+        "node_hash_v1:01579e170260305575faa8289ac5c80a0bc5e8569166c178ab86c504fd7746d4"
+      ],
+      [
+        "node_hash_v1:b81edae3dd2461115bf470e146c9a6fc9cf7a31affc9c584bde92ddbde6671c3",
+        "node_hash_v1:c6b282e9050c48669f4f089fa191cb1a0e8aaaf5d5a200388f87bb526fa5ba7a"
+      ],
+      [
+        "node_hash_v1:c6b282e9050c48669f4f089fa191cb1a0e8aaaf5d5a200388f87bb526fa5ba7a",
+        "node_hash_v1:14399c3998c6eeb5be26d14ca801c217c7395b8c781d998b5ea7afafab208037"
+      ]
+    ]
+  },
+  "bindings": {
+    "sources": {
+      "a": {
+        "source_type": "arrow_table",
+        "tag_columns": [
+          "subject",
+          "session"
+        ],
+        "record_id_columns": null,
+        "tag_only_columns": true,
+        "source_name": "units",
+        "source_name_given": true,
+        "source_version": 1,
+        "full_source_id": "arrow_table_v1:units",
+        "content_hash": "semantic_v1:d71a9415c6e5904be05dcfde32a576b6a1af6f3d7f5cc7d3625810fb1d10c1bb",
+        "pipeline_hash": "semantic_v1:800bb0fd7073552fc398a70deeee9650247fc3e5197067884db3166da29d2fea",
+        "tag_schema": {
+          "subject": "large_string",
+          "session": "int64"
+        },
+        "data_schema": {
+          "x": "int64",
+          "w": "double",
+          "label": "large_string"
+        },
+        "nullable": {
+          "tag": [],
+          "data": []
+        }
+      }
+    },
+    "database": {
+      "type": "delta_table",
+      "root_uri": "./db",
+      "base_path": [],
+      "batch_size": 1000,
+      "max_hierarchy_depth": 10,
+      "allow_schema_evolution": true
+    },
+    "result_database": null
+  }
+}

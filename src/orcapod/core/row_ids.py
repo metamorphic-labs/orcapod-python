@@ -192,14 +192,23 @@ def record_id_preimage(
         result id). A pipeline row stores the four columns as they are here, so it
         gives its record id again from its own columns.
     """
+    return _record_id_preimage_before_node_hash(
+        node_content_hash, instance, result_id
+    ).add_column(
+        1,
+        constants.NODE_HASH_COL,
+        pa.array([node_hash.to_prefixed_digest()], type=pa.large_binary()),
+    )
+
+
+def _record_id_preimage_before_node_hash(
+    node_content_hash: "ContentHash", instance: "ContentHash", result_id: uuid.UUID
+) -> "pa.Table":
+    """Build the record-id preimage shared by both layouts, without the node hash."""
     return pa.table(
         {
             constants.NODE_CONTENT_HASH_COL: pa.array(
                 [node_content_hash.to_prefixed_digest()], type=pa.large_binary()
-            ),
-            constants.NODE_HASH_COL: pa.array(
-                [node_hash.to_prefixed_digest()],
-                type=pa.large_binary(),
             ),
             INSTANCE_ID_COL: pa.array(
                 [instance.to_prefixed_digest()], type=pa.large_binary()
@@ -242,4 +251,32 @@ def record_id(
     """
     return hasher.hash_table(
         record_id_preimage(node_content_hash, instance, result_id, node_hash=node_hash)
+    )
+
+
+def record_id_before_node_hash(
+    hasher: "ArrowHasherProtocol",
+    node_content_hash: "ContentHash",
+    instance: "ContentHash",
+    result_id: uuid.UUID,
+) -> "ContentHash":
+    """Return a row's record id by the recipe of the ``pdb_v2`` layout.
+
+    Before ITL-2237 the preimage held the node's content hash, the instance id
+    and the result id, without the node hash. Only the migration assistant
+    (``orcapod.pipeline.node_hash_migration``) uses it, to check that a row of a
+    ``pdb_v2`` table is what it claims before it is carried into the current
+    layout under a record id computed by ``record_id``.
+
+    Args:
+        hasher: The Arrow hasher of the row's data context.
+        node_content_hash: The content hash of the node that recorded the row.
+        instance: The row's instance id.
+        result_id: The id of the result the row points at.
+
+    Returns:
+        The record id the ``pdb_v2`` layout stored.
+    """
+    return hasher.hash_table(
+        _record_id_preimage_before_node_hash(node_content_hash, instance, result_id)
     )
