@@ -10,8 +10,8 @@ The spec covers **two distinct operators, not two modes of one** (developer, 202
 - **`Union`** merges arbitrary streams of one user schema. Each input's system tags are
   folded into one canonical source-id and record-id pair (sections 3 and 4).
 - **`Reunion`** brings routed branches of one stream back together. The inputs must have
-  identical columns, system tags included; system-tag column names and source ids are
-  unchanged, and every record id gains the input's name in a structured form (section 5).
+  identical columns, system tags included. The output extends each system-tag column name,
+  preserves source-id values, and wraps each record id with the input's name (section 5).
 
 Both add the same new tag, holding the input's name, and share the interface (section 2),
 the identity rules (section 6), the fixtures and the test plan (section 14).
@@ -38,10 +38,10 @@ changes a row, a hash, a stored path or a column.
 `Reunion(tag="modality")({"rgb": r.rgb, "depth": r.depth})` takes branches that still carry
 one stream's system tags (the outputs of a route, each processed by steps that keep system
 tags) and puts their rows back into one stream. The inputs must have identical tag, data and
-system-tag columns with identical Arrow types; otherwise the reunion is refused. System-tag
-column names and source ids pass through unchanged; each record id becomes the structured
-text `{"input":"rgb","record":"row_3"}`, so a row that reached two branches stays two
-distinct rows. Together the two operators are the answer to ITL-2234's finding that
+system-tag columns with identical Arrow types. `Reunion` extends the system-tag column
+names and preserves the source-id values. Each record id becomes the structured text
+`{"input":"rgb","record":"row_3"}`, so a row that reached two branches stays two distinct
+rows. Together the two operators are the answer to ITL-2234's finding that
 disjoint branches cannot be rejoined: route, process each branch, then reunion the branches
 (when they kept their system tags) or union them (when they did not).
 
@@ -54,10 +54,10 @@ disjoint branches cannot be rejoined: route, process each branch, then reunion t
 | Inputs | a mapping, name to stream | a mapping, name to stream | positional, commutative | positional, commutative |
 | Columns required | same user tags and data columns, same types | same user tags, data and **system-tag** columns, same types | disjoint data columns | same system-tag columns, disjoint data columns |
 | New tag | yes, the input's name | yes, the input's name | no | no |
-| System-tag column names | one new pair, `::<union pipeline hash>` | unchanged | each extended by `::<pipeline hash>:<position>` | unchanged |
+| System-tag column names | one new pair, `::<union pipeline hash>` | each extended by `::reunion_v1` | each extended by `::<pipeline hash>:<position>` | unchanged |
 | Source id values | the input's, or `union_v1:` fold of several | unchanged | unchanged | unchanged |
 | Record id values | `{"input":...,"pairs":[...]}` | `{"input":...,"record":...}` in every record-id column | unchanged | unchanged |
-| Rejoin with the unsplit original | no (system-tag names differ) | no (record ids differ) | n/a | yes |
+| Rejoin with the unsplit original | no (system-tag names differ) | no (system-tag names differ) | n/a | yes |
 | Data synthesized | never (a tag only) | never (a tag only) | never | never |
 
 Which to use after a route: `Reunion` when every branch kept the input's system tags
@@ -145,21 +145,20 @@ Both function pods return the same output columns (here `frame` and `exposure` a
 recomputed), so the branches have identical tag, data and system-tag columns: a route keeps
 the input's system tags, and a function pod keeps its input's. `back` has every routed row
 once (the routes are disjoint), with each branch's own processing. Its system-tag column
-names are `frames_all`'s, its source ids are `frames_all`'s, and the record id of the row
-that was `row_3` of `frames_all` and went to `rgb` is:
+names extend `frames_all`'s by `::reunion_v1`, and its source-id values are `frames_all`'s.
+The row that was `row_3` of `frames_all` and went to `rgb` has this record id:
 
 ```text
-_tag_record_id::<S> = {"input":"rgb","record":"row_3"}
+_tag_record_id::<S>::reunion_v1 = {"input":"rgb","record":"row_3"}
 ```
 
 - Dropping the constant tag inside a branch keeps each branch's tag tuples unique (within
   the branch the tag has one value), and the reunion restores it. Without the drop the
   reunion needs another tag name: the new tag may not be named like an existing column
   (2.2).
-- `back` cannot be rejoined with `frames_all` (the unsplit original) or with a branch: the
-  system-tag column names agree, but every record id differs, so `Rejoin`'s inner join on
-  the system tags matches nothing. This is expected (developer, 2026-12-11). The original
-  row is still named: the `"record"` member is the original record id.
+- `Rejoin` refuses `back` alongside `frames_all` (the unsplit original) or a branch because
+  their system-tag column names differ (5.3). The `"record"` member holds the original
+  record id for provenance.
 - With overlapping routes a row that reached two branches is two rows of `back`, told apart
   by the new tag and by `"input"` in their record ids.
 
@@ -391,12 +390,18 @@ there. No lookup table is needed.
 stricter system-tag rule) and 3.1 (rows, row order, column order). It differs from `Union`
 only in what it does with the system tags.
 
-### 5.1 System-tag column names and source ids: unchanged
+### 5.1 System-tag column names and source-id values
 
-- The output's system-tag columns are the inputs' (identical by 2.3), with their names,
-  Arrow types and field declarations: rule 1, name-preserving, as a filter or a route.
-- Every source-id value passes through unchanged. A source id names the data set a row was
-  read from; the branch a row went through is not a data set.
+- Append `::reunion_v1` to both column names of every input system-tag pair (identical
+  across inputs by 2.3). This reserved block is introduced by `Reunion`, once per
+  application, including when reuniting an already reunited stream. Appending the same
+  block to both names preserves pair matching by name and keeps every pair in its original
+  column positions. Preserve each column's Arrow type, nullability and field metadata.
+- `output_schema()` applies the same name extension as execution. The fixed block gives
+  reunions over the same input system-tag names compatible output names even when their
+  branches were processed by different pipelines.
+- Every source-id value passes through unchanged. It continues to name the data set the
+  row came from.
 
 ### 5.2 Record ids: the input's name in a structured form
 
@@ -432,28 +437,29 @@ of downstream sources and provenance traces read.
 ### 5.3 Uniqueness and Rejoin
 
 - **System tags**: if each input's system tags are distinct per row, the output's are: two
-  rows of one input differ in some original record id, and two rows of different inputs
-  differ in `"input"`.
-- **Rejoin with the unsplit original**: refused in effect, and expected (developer,
-  2026-12-11). The system-tag column names agree, so `Rejoin` accepts the inputs, but
-  every record id differs from the original's, so its inner join on the system tags
-  matches no row. A user who wants the original's columns beside the reunited rows joins
-  on user tags (`Join`) instead.
+  rows of one input differ in a preserved source id or a wrapped record id, and two rows
+  of different inputs differ in `"input"`.
+- **Rejoin with the unsplit original or a branch**: `Rejoin` raises `InputValidationError`
+  for differing system-tag column names before matching rows. Record ids are opaque. A
+  source could hold both `row_3` and `{"input":"rgb","record":"row_3"}` under one source id.
+  The latter could also be the wrapped id of the former, so equality of the values alone
+  could pair unrelated rows. Extending the names keeps those schemas distinct even in
+  this case. A user can put the original's columns beside the reunited rows with `Join`
+  on user tags.
 - **Rejoin of two reunions**: two reunions of branches with the same names over one routed
   stream give the same record ids for the same origin row and branch, so `Rejoin` pairs
   them: route, process two ways per branch, reunion each way, rejoin the two reunited
   streams.
-- **Provenance**: a trace steps from a reunited row to its branch row by reading
-  `"record"`; from a union row by reading `"pairs"` (4.2).
+- **Provenance**: a trace steps from a reunited row to its branch row by removing the
+  final `::reunion_v1` block from each system-tag name and reading `"record"` from each
+  wrapped id. It steps from a union row by reading `"pairs"` (4.2).
 
 ### 5.4 Union or Reunion: why two operators
 
-They answer two different situations and keep different promises: `Reunion` promises the
-input's lineage is unchanged (column names and source ids, one record-id wrapper), and so
-must refuse branches whose lineage differs; `Union` accepts any inputs of one user schema
-and so must fold their lineage into one new pair. A mode argument would make one class
-keep two sets of promises; two classes (as `Join` and `Rejoin`) keep each simple and make
-the choice visible in the pipeline.
+`Reunion` requires matching input system-tag schemas and preserves each lineage pair,
+extending its column names and wrapping its record id. `Union` accepts any inputs of one
+user schema and folds their lineage into one new pair. Two classes (as `Join` and
+`Rejoin`) make the choice visible in the pipeline.
 
 ## 6. Identity
 
@@ -477,8 +483,8 @@ The two operators follow one rule; only their names in the identity differ.
 - **Node hash**: the pipeline hash with its name chain; the node label defaults to
   `Union` or `Reunion` (with the usual collision suffix) or `label=`.
 - **System-tag column names**: `Union` names its one pair after its own pipeline hash
-  (4.1); `Reunion` keeps its inputs' names, so a step after a reunion sees the routed
-  stream's names (a later `Join` extends them as usual).
+  (4.1). `Reunion` extends its input names with the fixed block in 5.1. A later `Join`
+  extends those names as usual.
 - A repeated input (one stream under two values) is two positions in the tuple; nothing is
   folded or deduplicated.
 - **Stored-table scope**: an operator job node with `LOG` or `REPLAY` keeps its cache in
@@ -524,9 +530,10 @@ context exists.
 - **Sync** (`static_process`): validate (2.3); for each input in value order, read its table
   with system tags and source info, rewrite its system tags (`Union`: build the canonical
   pair columns with the two `stream_builder` column functions and drop the input's own
-  system-tag columns; `Reunion`: replace each record-id column by the `stream_builder`
-  column function of 5.2, in place, keeping its field), add the new tag column (a constant `large_string` column, as `AddTags._constants` builds), and
-  concatenate. Zero-row inputs contribute nothing; the zero-row output table
+  system-tag columns; `Reunion`: rename both columns of each system-tag pair as in 5.1
+  and rewrite each record-id column in place using the `stream_builder` column function
+  of 5.2), add the new tag column (a constant `large_string` column, as `AddTags._constants`
+  builds), and concatenate. Zero-row inputs contribute nothing. The zero-row output table
   (`typed_zero_row_table`) is the operator applied to the inputs' zero-row tables, as for
   every operator.
 - **Async, rows** (`async_execute`): no barrier. Each input channel is read concurrently;
@@ -559,7 +566,7 @@ context exists.
 ## 12. Provisional status
 
 `Union` and `Reunion` are both added to `PROVISIONAL_OPERATORS` with `"ITL-2235"` and set
-`PROVISIONAL = True`: their record-id forms, `Union`'s system-tag names and fold label are
+`PROVISIONAL = True`: their record-id forms, system-tag names and `Union`'s fold label are
 new and not yet proven. Building or loading either issues `ProvisionalHashWarning` once per
 operator per process. Golden cases declare them (`provisional=("Union",)`,
 `provisional=("Reunion",)`) and live in the provisional golden files. Both are added to
@@ -671,19 +678,27 @@ Shared (both operators):
 
 `Reunion` only:
 
-- **System tags unchanged**: the output's system-tag column names, types, field
-  declarations and source-id values equal the inputs'; `output_schema` predicts them.
+- **System-tag schema**: both columns of each pair gain one `::reunion_v1` block in place.
+  Arrow types, nullability, field metadata and source-id values are preserved.
+  `output_schema` predicts the same names as execution.
 - **Record id**: every record-id column rewritten to `{"input":...,"record":...}` (pinned
   strings), for an input with one pair and for a routed stream that went through a `Join`
   before the route (two record-id columns, both rewritten with the same `"input"`); a key
   record id holding `:` and quotes; the row and column builders agree byte for byte
   (property test); a reunion over a reunion.
 - **Refusal of differing system tags**: a branch through a `Join`, a `GroupBy` or a
-  `Batch` beside one that was not; branches of two different routed streams; the error
-  names the columns and points to `Union`.
+  `Batch` beside a branch that kept its system tags. For two different routed streams,
+  use branches with identical user schemas and differing system-tag column names. The
+  error names the columns and points to `Union`.
 - **Route then reunion round trip** (section 1.1): route by a tag into disjoint branches,
   drop the tag, process each branch with a function pod, reunion back under the same tag
-  name: every row once, the original user-tag tuples, source ids and system-tag column
-  names, the processed data. With overlapping routes, a row in two branches appears twice.
-  `Rejoin` of the result with `frames_all` gives zero rows (record ids differ, expected);
-  `Rejoin` of two reunions of the same branches pairs every row.
+  name. Expect every row once, the original user-tag tuples and source-id values, the
+  extended system-tag column names and the processed data. With overlapping routes, a
+  row in two branches appears twice.
+- **Rejoin**: in each case project the first input to the `frame` data column and the
+  second to `exposure`, retaining user tags and system tags on both. Assert that `Rejoin`
+  refuses the reunited stream with `frames_all` or with a branch because the system-tag
+  names differ. Include a source with equal source ids and distinct record ids `row_3`
+  and `{"input":"rgb","record":"row_3"}`, with `row_3` routed to `rgb`, so the refusal
+  holds even when the wrapped id equals the other row's original id. `Rejoin` of two
+  reunions of the same branches pairs every row with the same origin and branch.
