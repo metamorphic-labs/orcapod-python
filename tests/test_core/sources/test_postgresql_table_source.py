@@ -502,8 +502,8 @@ class TestFromConfig:
         assert src2.content_hash() == src.content_hash()
         assert src2.pipeline_hash() == src.pipeline_hash()
 
-    @pytest.mark.parametrize("saved_dsn", [SAVED_DSN, DSN])
-    def test_from_config_with_explicit_tag_columns(self, saved_dsn: str):
+    def test_from_config_with_explicit_tag_columns(self):
+        saved_dsn = SAVED_DSN
         from orcapod.core.sources import PostgreSQLTableSource
 
         with patch(_PATCH) as mock_cls:
@@ -519,6 +519,22 @@ class TestFromConfig:
             mock_cls.assert_called_once_with(saved_dsn)
         tag_schema, _ = src2.output_schema()
         assert "trial" in tag_schema
+
+    def test_from_config_refuses_a_saved_password(self):
+        """A saved connection string never holds the reader's credential (ITL-2143)."""
+        from orcapod.core.sources import PostgreSQLTableSource
+        from orcapod.errors import SavedCredentialError
+
+        with patch(_PATCH) as mock_cls:
+            mock_cls.return_value = _make_mock_connector()
+            src = PostgreSQLTableSource(
+                DSN, "measurements", tag_columns=["trial"], tag_only_columns=True
+            )
+        config = {**src.to_config(), "dsn": DSN}
+        with patch(_PATCH) as mock_cls:
+            with pytest.raises(SavedCredentialError, match="'password'"):
+                PostgreSQLTableSource.from_config(config)
+            mock_cls.assert_not_called()
 
     def test_from_config_missing_dsn_raises(self):
         from orcapod.core.sources import PostgreSQLTableSource

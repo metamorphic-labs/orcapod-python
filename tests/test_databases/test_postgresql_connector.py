@@ -221,7 +221,7 @@ class TestConfig:
             public = {
                 key: value
                 for key, value in options.items()
-                if key not in {"password", "sslpassword"}
+                if key not in {"password", "sslpassword", "passfile"}
             }
             assert config["dsn"] == (
                 make_conninfo("", **public) if public != options else dsn
@@ -239,9 +239,9 @@ class TestConfig:
         dsn = "host=localhost oauth_client_id=client oauth_client_secret=oauth-marker"
         with patch("psycopg.connect"):
             with PostgreSQLConnector(dsn) as connector:
+                # The OAuth client id chooses the reader's credential too (ITL-2143).
                 assert conninfo_to_dict(connector.to_config()["dsn"]) == {
                     "host": "localhost",
-                    "oauth_client_id": "client",
                 }
 
     def test_invalid_dsn_error_omits_the_input(self) -> None:
@@ -252,17 +252,19 @@ class TestConfig:
         assert "password-marker" not in str(failure.value)
         assert failure.value.__context__ is None
 
-    def test_from_config_reads_legacy_password(self) -> None:
+    def test_from_config_refuses_legacy_password(self) -> None:
+        """A saved password is never used to connect, in any load (ITL-2143)."""
+        from orcapod.errors import SavedCredentialError
+
         with patch("psycopg.connect") as mock_connect:
-            mock_connect.return_value = MagicMock()
             config = {
                 "connector_type": "postgresql",
                 "dsn": "postgresql://user:legacy-marker@localhost/test",
             }
-            connector = PostgreSQLConnector.from_config(config)
-            assert isinstance(connector, PostgreSQLConnector)
-            mock_connect.assert_called_once_with(config["dsn"], autocommit=False)
-            connector._conn = None
+            with pytest.raises(SavedCredentialError, match="'password'") as failure:
+                PostgreSQLConnector.from_config(config)
+            assert "legacy-marker" not in str(failure.value)
+            mock_connect.assert_not_called()
 
     def test_from_config_wrong_type_raises(self) -> None:
         with pytest.raises(ValueError, match="postgresql"):
