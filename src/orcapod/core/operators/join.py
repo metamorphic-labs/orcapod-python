@@ -1307,17 +1307,13 @@ class Join(NonZeroInputOperator):
                         this_keys = set(tag.keys())
                         other_keys = set(buffers[other][0][0].keys())
                         shared_keys = tuple(sorted(this_keys & other_keys))
-                        # Check the key types once, on the first row of each side,
-                        # so the error does not depend on whether any values match.
-                        self._check_shared_key_types(
-                            tag, buffers[other][0][0], shared_keys
-                        )
-                        # The same for the token column of a data-tag both sides
-                        # hold, which the join merges (side 0 is the earlier input).
-                        rows = [buffers[other][0], (tag, pkt)]
+                        # Check each side's first row in canonical input order,
+                        # as the sync path does, even when no values match.
+                        row, other_row = (tag, pkt), buffers[other][0]
                         (first_tag, first), (second_tag, second) = (
-                            rows if other == 0 else rows[::-1]
+                            (row, other_row) if side == 0 else (other_row, row)
                         )
+                        self._check_shared_key_types(first_tag, second_tag, shared_keys)
                         self._check_merged_token_types(
                             first_tag, first, second_tag, second
                         )
@@ -1400,7 +1396,7 @@ class Join(NonZeroInputOperator):
         type in both, and one the sync join can match on.
 
         Args:
-            first: A tag from one input.
+            first: A tag from the canonically earlier input.
             second: A tag from the other input.
             keys: The tag columns the two inputs share.
 
