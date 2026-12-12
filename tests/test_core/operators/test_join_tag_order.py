@@ -29,6 +29,7 @@ from orcapod.channels import Channel
 from orcapod.core.operators import Join, MergeJoin
 from orcapod.core.operators.base import BinaryOperator, NonZeroInputOperator
 from orcapod.core.sources.arrow_table_source import ArrowTableSource
+from orcapod.errors import InputValidationError
 from orcapod.protocols.core_protocols import DataProtocol, TagProtocol
 
 _SCRIPT = """
@@ -226,3 +227,64 @@ def test_async_matches_sync_column_order(case: str) -> None:
     for first, second in ((a, b), (b, a)):
         expected = [list(keys) for keys in operator.process(first, second).keys()]
         assert asyncio.run(_async_first_row(operator, first, second)) == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("first_input", [0, 1])
+async def test_join_key_type_error_matches_sync_in_both_arrival_orders(
+    first_input: int,
+) -> None:
+    """The first rows declare their key types in either order (ITL-2304)."""
+    narrow = ArrowTableSource(
+        pa.table(
+            {
+                "group": ["g", "g"],
+                "unit": pa.array([1, 2], pa.int32()),
+                "x": [3, 4],
+                "y": [5, 6],
+            }
+        ),
+        tag_columns=["group", "unit"],
+        tag_only_columns=True,
+        source_id="narrow",
+    )
+    wide = ArrowTableSource(
+        pa.table(
+            {
+                "unit": pa.array([7, 8], pa.int64()),
+                "z": [9, 10],
+                "group": ["g", "g"],
+                "w": [11, 12],
+            }
+        ),
+        tag_columns=["unit", "group"],
+        tag_only_columns=True,
+        source_id="wide",
+    )
+    op = Join()
+    with pytest.raises(InputValidationError, match="column 'unit'") as sync_error:
+        _ = op(narrow, wide).as_table()
+
+    inputs = (narrow, wide)
+    channels = (Channel[Row](buffer_size=1), Channel[Row](buffer_size=1))
+    output = Channel[Row]()
+
+    async def feed_inputs() -> None:
+        # The first channel's second send waits for Join to read its first row.
+        # Only then can Join receive any row from the other channel.
+        for index in (first_input, 1 - first_input):
+            for row in inputs[index].iter_data():
+                await channels[index].writer.send(row)
+            await channels[index].writer.close()
+
+    async with asyncio.TaskGroup() as tasks:
+        _ = tasks.create_task(feed_inputs())
+        with pytest.raises(ExceptionGroup) as async_error:
+            await op.async_execute(
+                [channel.reader for channel in channels],
+                output.writer,
+                input_pipeline_hashes=[stream.pipeline_hash() for stream in inputs],
+            )
+    (error,) = async_error.value.exceptions
+    assert isinstance(error, InputValidationError)
+    assert str(error) == str(sync_error.value)
