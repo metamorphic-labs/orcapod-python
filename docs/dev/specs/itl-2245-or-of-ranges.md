@@ -2,8 +2,8 @@
 
 Status: design only, no implementation yet. Revised on 2026-12-14 for the developer's decision:
 `|` is accepted in a restriction for an OR of ranges on one column, normalised into the same
-node `in_ranges` builds (sections 1.2 and 1.3). The cap and Q3 to Q8 remain recommendations
-awaiting the developer. Read on
+node `in_ranges` builds (sections 1.2 and 1.3). Q1 to Q6 are decided (section 7). Q7 and Q8
+are open, with the developer. Read on
 `main` at b740f9e. It builds on ITL-998 (ranges in `where()`), ITL-1775 (key ranges from
 where clauses), ITL-2242 (key-tuple membership, `cols(...).is_in`), ITL-2254
 (`PollingSource.where`) and ITL-2259 (the `max_scan_bytes` guard). It also has to fit the open
@@ -108,7 +108,7 @@ like `is_in`, and its argument is a set of rows.
   `TupleMembership`.
 - `Filter` refuses it in this version, as it refuses `TupleMembership`: `check_filter_condition`
   names the node and points to `|` of `between`. Accepting it in `Filter` would put a new form
-  into an operator's identity. That is deferred (open question Q5).
+  into an operator's identity. That is deferred (Q5, decided; follow-up ITL-2317).
 - `closed` stays required for `in_ranges` (Q1 stands for it). The `|` spelling needs no
   `closed`: its comparison operators state it (section 1.3).
 
@@ -284,8 +284,8 @@ Every requirement must hold (the top level stays "all of"):
 - A tuple membership (ITL-2242) intersects as well. Its columns may overlap the `by` columns.
 - A contradiction is kept, never refused. It reads zero rows. This matches `combined` and the
   existing rule that ranges of one column add up and may select no row. The one existing refusal
-  stays as it is: a column required to equal two values. (This is open question Q3 if the
-  developer wants a refusal here.)
+  stays as it is: a column required to equal two values. (Q3, decided. Detecting a contradiction
+  and warning or refusing by mode is the follow-up ITL-2315.)
 
 ### 2.5 Chaining, text, config, saved jobs
 
@@ -431,7 +431,7 @@ The windows are not pushed into the scan filter as an OR. Their key ranges alrea
 read, and an OR of windows costs two comparisons each out of the shared budget of 512
 (`_MAX_SCAN_COMPARISONS`). The one exception is the fallback in 4.1, which sends the two covering
 bounds. Pushing an OR within the budget when no key range carries the windows is left to
-measurement, beside ITL-2252 (Q4).
+measurement, beside ITL-2252 (Q4, decided: deferred to ITL-2316).
 
 ### 4.4 The exact check after the read
 
@@ -588,31 +588,35 @@ tests in `tests/test_types/`.
 - **Order invariance** (`tests/test_core/test_order_invariance.py`): a restricted source case
   with the rows and the `by` columns permuted.
 
-## 7. Open questions, each with a recommendation
+## 7. Questions: Q1 to Q6 decided, Q7 and Q8 open
 
-- **Q1. Spelling and `closed`.** Decided (2026-12-14): both spellings, normalised into one node
-  (1.2, 1.3). Following the developer's reading, `in_ranges` keeps `closed` required, and the `|`
-  form takes it from its operators.
+- **Q1. Spelling and `closed`.** DECIDED (2026-12-14):
+  - Both spellings are accepted and normalised into one node (1.2, 1.3).
+  - `closed=` is required on `in_ranges`.
+  - The docs and examples lead with half-open windows (`closed="left"`). Such windows place
+    non-overlapping windows one after another cleanly.
+  - The `|` form takes `closed` from its operators (1.3).
 - **Q2. The cap on key ranges sent.** Measured (4.2.1): no per-range cost is visible above the
-  noise up to 4,000 ranges, while the transfer falls to the windows' rows. I recommend
-  `_MAX_KEY_RANGES = 4_096` (as `_MAX_KEY_POINTS`), with the smallest-gap join past it.
-- **Q3. Contradictions.** I recommend keeping them: zero rows, no refusal, consistent with
-  `combined` and with ranges today. The alternative is to refuse an `in_ranges` whose windows are
-  all clipped away by other ranges on `c`.
-- **Q4. An OR of windows in the scan filter when no key range carries them.** I recommend
-  deferring it: covering bounds only for now, and a follow-up measured with ITL-2252.
-- **Q5. `Filter` accepting `in_ranges`.** I recommend deferring it: `Filter` refuses the node in
-  this version (as `TupleMembership`). Accepting it later puts the canonical form into `Filter`'s
-  identity, which is a hash decision of its own.
-- **Q6. Merging at construction.** I recommend it: equality by the rows selected and a smaller
-  saved form. The cost is that `text()` shows the merged windows, not the ones given.
-- **Q7. Where `|` is normalised.** I recommend normalising in the restriction only
+  noise up to 4,000 ranges, while the transfer falls to the windows' rows. DECIDED (2026-12-14):
+  `_MAX_KEY_RANGES = 4_096`, with the smallest-gap join within a prefix past it (4.2).
+- **Q3. Contradictions.** DECIDED (2026-12-14): allowed. They read zero rows and are not
+  refused, consistent with `combined` and with ranges today. Detecting a contradiction, then
+  warning or refusing by mode, is the follow-up ITL-2315.
+- **Q4. An OR of windows in the scan filter when no key range carries them.** DECIDED
+  (2026-12-14): deferred. Only the covering bounds are sent for now. Follow-up: ITL-2316.
+- **Q5. `Filter` accepting `in_ranges`.** DECIDED (2026-12-14): deferred. `Filter` refuses the
+  node in this version, as it refuses `TupleMembership`. Accepting it later puts the canonical
+  form into `Filter`'s identity, which is a hash decision of its own. Follow-up: ITL-2317.
+- **Q6. Merging at construction.** DECIDED (2026-12-14): windows are merged at construction
+  (2.3). This gives equality by the rows selected and a smaller saved form. The cost is that
+  `text()` shows the merged windows, not the ones given.
+- **Q7. Where `|` is normalised.** OPEN, with the developer. I recommend normalising in the restriction only
   (`restriction_form`, called by `where_condition`; 1.3). Then `Filter` and a bare `A | B` are
   untouched, and every condition a source holds is spelling-independent. The alternative is to
   normalise in `Condition.__or__`. That makes `A | B == in_ranges(...)` as bare objects. But
   `Filter` would then have to accept `RangeMembership`, which is Q5, and the identity of a
   `Filter` built on such a `|` would move, which needs a list of moved provisional golden values.
-- **Q8. Which columns the equalities may name.** The decision speaks of equalities "on the
+- **Q8. Which columns the equalities may name.** OPEN, with the developer. The decision speaks of equalities "on the
   key-prefix columns". I read that as naming what the form is for, not as a new refusal. The
   `by` columns may be any columns of a supported type, for both spellings. When they make up a
   key prefix with `c` next, the windows are planned as key ranges (4.1). Otherwise the read
@@ -626,8 +630,9 @@ tests in `tests/test_types/`.
 - compact saved forms and large-set text beyond the existing summary (ITL-2243);
 - a range folded into a tuple plan in general (ITL-2243), beyond what `by` gives here;
 - string or float ranges;
-- `Filter` support;
-- an OR of windows in the scan filter;
+- `Filter` support (ITL-2317);
+- an OR of windows in the scan filter (ITL-2316);
+- detecting a contradiction and warning or refusing (ITL-2315);
 - any per-range cost model beyond the cap;
 - in the `|` form: an `|` nested inside an alternative (distributing
   `(s == "s1") & (w1 | w2)`), alternatives with mixed `closed` kinds, one-sided alternatives
