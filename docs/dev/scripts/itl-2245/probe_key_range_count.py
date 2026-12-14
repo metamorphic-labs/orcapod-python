@@ -18,7 +18,7 @@ each repeated ``REPEATS`` times (median wall seconds reported):
 Every read checks that the rows kept equal the windows' rows. The table is dropped at the
 end, also after a failure. Standard output is redacted (no project, table name or id);
 standard error names the table created and dropped, so a table left by a crash can be
-dropped by hand. Only standard output is committed.
+dropped by hand. Only standard output is committed, as ``probe_key_range_count.out``.
 
 Usage (from the repository root, with a workload sign-in in the environment and the
 test project's id in ``PROBE_PROJECT``)::

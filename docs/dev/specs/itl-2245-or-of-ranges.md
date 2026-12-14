@@ -387,7 +387,7 @@ nothing to weigh. The cap only bounds the size of one request and the planning w
 #### 4.2.1 Live measurement (2026-12-14)
 
 Script: `docs/dev/scripts/itl-2245/probe_key_range_count.py`. Raw output:
-`docs/dev/scripts/itl-2245/probe_key_range_count-output.txt`. Setup:
+`docs/dev/scripts/itl-2245/probe_key_range_count.out`. Setup:
 
 - one throwaway keyed table in the test project, created and dropped by the run;
 - spiral-sdk through the checkout's lock;
@@ -595,6 +595,13 @@ case in `tests/test_core/test_order_invariance.py`.
   - A bare `A | B` outside a restriction stays an `AnyOf`.
 - **Order invariance** (`tests/test_core/test_order_invariance.py`): a restricted source case
   with the rows and the `by` columns permuted.
+
+**Live check** (run on a throwaway keyed table in the test project, dropped afterwards):
+`docs/dev/scripts/itl-2245/live_check_in_ranges.py`, output
+`docs/dev/scripts/itl-2245/live_check_in_ranges.out`. Against the plain read filtered
+locally, the rows are equal for several windows on one prefix (3 key ranges), for windows
+per prefix written with `|` and with `in_ranges` (equal conditions, 6 key ranges each), and
+with the cap forced to 3 (3 key ranges).
 
 ## 7. Questions, all decided
 

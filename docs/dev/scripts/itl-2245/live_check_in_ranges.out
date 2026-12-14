@@ -1,0 +1,12 @@
+table: key (session string, t int64), 3 sessions x 20,000 rows, data value int64; 3 appends in 5.4 s
+reference, no restriction: 2.80 s, 60,000 rows; plan: no key range
+(a) in_ranges, 3 windows on one prefix: 0.72 s, 650 rows; plan: 3 key ranges
+  (a): rows equal the reference (650)
+(b) conditions equal: t in ranges by session: 's0': [10, 20), [900, 1000); 's1': [0, 5), [7000, 7400); 's2': [3000, 3001), [19990, 20000)
+(b) in_ranges, windows per prefix: 1.36 s, 526 rows; plan: 6 key ranges
+  (b) in_ranges: rows equal the reference (526)
+(b) or of ranges, windows per prefix: 1.28 s, 526 rows; plan: 6 key ranges
+  (b) or: rows equal the reference (526)
+(c) in_ranges, cap forced to 3: 1.31 s, 526 rows; plan: 3 key ranges
+  (c): rows equal the reference (526)
+table dropped
