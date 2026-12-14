@@ -195,9 +195,25 @@ def timed(
     return table
 
 
-def check_rows(table: pa.Table | None, expected: int) -> None:
-    """Print and check the rows of a read: their count, distinct keys, key order and
-    the write of each value; a failed check is recorded in ``_FAILURES``."""
+def expected_keys(probe: int | None = None) -> list[tuple[str, int, int]]:
+    """Return the keys a read must give, in key order: every key, or those of ``probe``."""
+    return sorted(
+        (hash_of(h), h * PROBES_PER_HASH + p, unit)
+        for h in range(HASHES)
+        for p in range(PROBES_PER_HASH)
+        for unit in range(UNITS)
+        if probe is None or h * PROBES_PER_HASH + p == probe
+    )
+
+
+def check_rows(table: pa.Table | None, expected: list[tuple[str, int, int]]) -> None:
+    """Print and check the rows of a read: exactly the expected keys, in key order, and
+    the write of each value; a failed check is recorded in ``_FAILURES``.
+
+    Args:
+        table: The rows read; ``None`` when the read failed (already recorded).
+        expected: The keys the read must give, in key order (``expected_keys``).
+    """
     if table is None:
         return
     keys = list(
@@ -214,13 +230,14 @@ def check_rows(table: pa.Table | None, expected: int) -> None:
     written = probes if LAYOUT == "probe" else units
     gens_match = all(g == w % WRITES for g, w in zip(gens, written, strict=True))
     say(
-        f"  rows={len(keys)} expected={expected} distinct_keys={len(set(keys))} "
-        f"key_order={keys == sorted(keys)} gen_matches_write={gens_match}"
+        f"  rows={len(keys)} expected={len(expected)} distinct_keys={len(set(keys))} "
+        f"key_order={keys == sorted(keys)} keys_match={keys == expected} "
+        f"gen_matches_write={gens_match}"
     )
-    if not (
-        len(keys) == expected == len(set(keys)) and keys == sorted(keys) and gens_match
-    ):
-        _FAILURES.append(f"rows of a read: {len(keys)} of {expected}, or out of order")
+    if not (keys == expected and gens_match):
+        _FAILURES.append(
+            f"rows of a read: {len(keys)} keys, not the {len(expected)} expected"
+        )
 
 
 def raw_read(table: Any, columns: list[str] | None) -> pa.Table:
@@ -287,7 +304,7 @@ def main() -> None:
             lambda: source().as_table(),
             instruments,
         )
-        check_rows(first, total)
+        check_rows(first, expected_keys())
         say(f"  piece size after the first read: {key_planned_piece_rows(table_id)}")
         del first
         second = timed(
@@ -295,7 +312,7 @@ def main() -> None:
             lambda: source().as_table(),
             instruments,
         )
-        check_rows(second, total)
+        check_rows(second, expected_keys())
         del second
 
         forget_key_planned_tables()
@@ -304,7 +321,7 @@ def main() -> None:
             lambda: source().where(probe=SELECTIVE_PROBE).as_table(),
             instruments,
         )
-        check_rows(restricted, UNITS)
+        check_rows(restricted, expected_keys(SELECTIVE_PROBE))
         say(f"  marked after 5a: {key_planned_piece_rows(table_id) is not None}")
         forget_key_planned_tables()
         connector_module.mark_key_planned(table_id)
@@ -313,7 +330,7 @@ def main() -> None:
             lambda: source().where(probe=SELECTIVE_PROBE).as_table(),
             instruments,
         )
-        check_rows(restricted, UNITS)
+        check_rows(restricted, expected_keys(SELECTIVE_PROBE))
     except Exception:
         say(traceback.format_exc())
         raise

@@ -20,6 +20,7 @@ import pytest
 
 from orcapod.databases import SpiralDBKeyedConnector
 from orcapod.databases.spiraldb_keyed import connector as connector_module
+from orcapod.databases.spiraldb_keyed import key_planned as key_planned_module
 from orcapod.databases.spiraldb_keyed.key_planned import (
     forget_key_planned_tables,
     key_planned_piece_rows,
@@ -541,6 +542,51 @@ class TestReviewFindings:
         assert table.num_rows == 0
         assert _full_scans()[0].refused
         assert key_planned_piece_rows(project.table_id) is not None
+
+
+class TestSecondReviewFindings:
+    """Regressions for the second review of the key-planned read (ITL-2026)."""
+
+    def test_a_refusal_does_not_retire_the_client(self, project, budget):
+        with SpiralDBKeyedConnector(_PROJECT, "default") as connector:
+            batches = list(connector.lookup_table("wide").scan_batches())
+            health = connector._health  # pyright: ignore[reportPrivateUsage]  # the test is about it
+
+            assert pa.Table.from_batches(batches).num_rows == _KEYS
+            assert _full_scans()[0].refused
+            assert health.failed is False
+
+    def test_another_failure_still_retires_the_client(self, project, monkeypatch):
+        mark_key_planned(project.table_id)
+        _fail_piece_scans(monkeypatch, times=1)
+
+        with SpiralDBKeyedConnector(_PROJECT, "default") as connector:
+            batches = list(connector.lookup_table("wide").scan_batches())
+            health = connector._health  # pyright: ignore[reportPrivateUsage]  # the test is about it
+
+            assert pa.Table.from_batches(batches).num_rows == _KEYS
+            assert health.failed is True
+
+    def test_an_unprintable_error_is_not_a_refusal(self):
+        class Unprintable(Exception):
+            def __str__(self) -> str:
+                raise RuntimeError("cannot print")
+
+        assert key_planned_module.is_budget_refusal(Unprintable()) is False
+
+    def test_a_forked_child_starts_unmarked_under_a_new_lock(self, project):
+        mark_key_planned(project.table_id)
+        held = key_planned_module._lock  # pyright: ignore[reportPrivateUsage]  # the test is about it
+        # As if another thread of the parent held the lock at the fork.
+        assert held.acquire(timeout=1)
+        try:
+            key_planned_module._forget_in_child()  # pyright: ignore[reportPrivateUsage]  # what the fork hook runs
+
+            assert key_planned_piece_rows(project.table_id) is None
+            mark_key_planned(project.table_id)
+            assert key_planned_piece_rows(project.table_id) is not None
+        finally:
+            held.release()
 
 
 class TestTheFakeBudget:

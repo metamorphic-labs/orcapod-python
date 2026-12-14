@@ -216,7 +216,10 @@ def _service_call(
     except error_types as exc:
         # The SDK's own error class is not named here: it may not be installed.
         if not isinstance(exc, (TableSchemaError, NullInNonNullableColumnError)):
-            if health is not None:
+            # A refusal above SpiralDB's request memory budget is a refusal of that
+            # read, not a failure of the client: the read goes on in key-planned pieces
+            # (ITL-2026), and the client stays shared.
+            if health is not None and not is_budget_refusal(exc):
                 health.failed = True
             _add_note_best_effort(exc, f"SpiralDB: could not {doing}")
         raise
@@ -2833,8 +2836,11 @@ class SpiralDBTable:
                 ).to_reader()
         except Exception as exc:
             raise _ServiceFailure from exc
+        # The rows still wanted: a row past them is never validated, so a null in it
+        # cannot fail the read (as on one scan).
+        left = limit
         try:
-            while True:
+            while left is None or left > 0:
                 try:
                     with self._connector._service_call(
                         "read a piece of", self._table_name
@@ -2844,12 +2850,16 @@ class SpiralDBTable:
                     raise _ServiceFailure from exc
                 if batch is None:
                     return
-                yield plan.reading.prepare(
+                batch = plan.reading.prepare(
                     batch,
                     memberships=plan.local_memberships,
                     equalities=plan.local,
                     tuples=plan.checks,
+                    limit=left,
                 )
+                if left is not None:
+                    left -= batch.num_rows
+                yield batch
         finally:
             reader.close()
 

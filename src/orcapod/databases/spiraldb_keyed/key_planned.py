@@ -20,6 +20,7 @@ process. It is in no hash, identity, config or saved job.
 
 from __future__ import annotations
 
+import os
 from threading import Lock
 from typing import Any, cast
 
@@ -36,6 +37,21 @@ _lock = Lock()
 _piece_rows: dict[str, int] = {}
 
 
+def _forget_in_child() -> None:
+    """In a forked child: start unmarked, under a new lock.
+
+    The parent's lock is never taken: another thread of the parent may have held it at
+    the fork, and nothing in the child would release it.
+    """
+    global _lock, _piece_rows
+    _lock = Lock()
+    _piece_rows = {}
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_forget_in_child)
+
+
 def is_budget_refusal(error: BaseException) -> bool:
     """Return whether ``error``, or an error it was raised from, is SpiralDB's refusal of
     a read request above its memory budget.
@@ -44,6 +60,9 @@ def is_budget_refusal(error: BaseException) -> bool:
     ``SpiralError`` whose message holds ``Scandal:BudgetExceeded``; spiral-sdk has no
     class of its own for it.
 
+    An error whose text cannot be formed (its ``__str__`` raises) is not a refusal: the
+    question never replaces the error being handled.
+
     Args:
         error: The error a read raised.
     """
@@ -51,7 +70,11 @@ def is_budget_refusal(error: BaseException) -> bool:
     current: BaseException | None = error
     while current is not None and id(current) not in seen:
         seen.add(id(current))
-        if _BUDGET_REFUSAL in str(current):
+        try:
+            text = str(current)
+        except Exception:  # noqa: BLE001  # an unprintable error is not a refusal
+            text = ""
+        if _BUDGET_REFUSAL in text:
             return True
         current = current.__cause__ or current.__context__
     return False
