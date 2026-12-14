@@ -460,7 +460,7 @@ rests on what is planned, never only on which columns are named. An `in_ranges` 
 it free: the read is checked against SpiralDB's estimate as today, and the error names the same
 remedy.
 
-### 4.6 The key-planned path (PR #780, open)
+### 4.6 The key-planned path (PR #780, merged)
 
 PR #780 moves planning into `_plan_read`, which the single scan, the key scan and the pieces
 share. The node plugs into `_plan_read`, so both paths plan it identically:
@@ -514,7 +514,9 @@ window-crossing split. The design is the same either way.
 
 Fake SDK (`tests/test_databases/fake_spiral_sdk.py`, which honours `key_ranges`). New
 `tests/test_core/sources/test_spiraldb_table_source_range_membership.py`, plus condition unit
-tests in `tests/test_types/`.
+tests in `tests/test_types_condition_in_ranges.py` (beside the other condition tests), the
+`PollingSource` cases in `tests/test_core/sources/test_polling_source_where.py` and the order
+case in `tests/test_core/test_order_invariance.py`.
 
 - **Condition unit tests:** construction checks (every refusal in 2.2); merging (overlapping,
   touching under each `closed`, `"none"` not merged, integers not merged by adjacency); equality

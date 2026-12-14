@@ -28,7 +28,7 @@ import re
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from datetime import date, datetime, timedelta, timezone
 from types import MappingProxyType
-from typing import Any, Literal, NamedTuple, Never, TypeAlias, TypeVar
+from typing import Any, Literal, NamedTuple, Never, TypeAlias, TypeVar, cast
 
 import pyarrow as pa
 from typing_extensions import override
@@ -167,7 +167,46 @@ class TupleMembership(NamedTuple):
     rows: tuple[tuple[object, ...], ...]
 
 
-Node: TypeAlias = "Term | TupleMembership | AllOf | AnyOf | Negation"
+RangeClosed: TypeAlias = Literal["left", "both", "right", "none"]
+"""Which ends of a window ``in_ranges`` includes (polars' ``is_between`` names):
+``"left"`` is ``low <= v < high``, ``"both"`` ``low <= v <= high``, ``"right"``
+``low < v <= high`` and ``"none"`` ``low < v < high``."""
+
+_CLOSED_KINDS: tuple[RangeClosed, ...] = ("left", "both", "right", "none")
+
+
+class RangeMembership(NamedTuple):
+    """The value of one column lies in one of several windows, per key prefix (ITL-2245).
+
+    Built by ``col(c).in_ranges(rows, by=..., closed=...)``, and by a source's
+    restriction from an or (``|``) of ranges of one column (``restriction_form``). A
+    row is kept when its ``by`` values equal the leading values of one of ``rows`` and
+    its value of ``path`` lies in that row's window under ``closed``; with no ``by``,
+    when the value lies in any window. Held canonically: ``by`` sorted by column name,
+    each row's leading values permuted to match, and the windows of each prefix merged
+    (overlapping windows always, touching ones unless ``closed`` is ``"none"``), sorted
+    by prefix then by low end. So the order of the rows, of the ``by`` columns, and how
+    the windows were split never count. It always holds at least two windows: one
+    window is the plain terms (two bounds and the ``by`` equalities). Only a source's
+    restriction takes it (``SpiralDBTableSource.where``, ``PollingSource.where``);
+    ``Filter`` refuses it.
+
+    Compare with ``same_node``, never ``==``.
+
+    Attributes:
+        path: The ranged column.
+        by: The prefix columns, sorted by name.
+        closed: Which window ends are included.
+        rows: ``(*by values, low, high)`` per window, in canonical order.
+    """
+
+    path: FieldPath
+    by: tuple[FieldPath, ...]
+    closed: RangeClosed
+    rows: tuple[tuple[object, ...], ...]
+
+
+Node: TypeAlias = "Term | TupleMembership | RangeMembership | AllOf | AnyOf | Negation"
 """A node of a condition's tree."""
 
 
@@ -674,20 +713,28 @@ def check_condition(condition: Condition, schema: pa.Schema) -> None:
             condition holds a tuple membership (``cols(...).is_in``), which only a
             source's ``where()`` takes.
     """
-    _refuse_tuple_memberships(condition)
+    _refuse_restriction_only_nodes(condition)
     for term in condition.terms():
         arrow_type = field_arrow_type(term.path, schema)
         _check_term(term, arrow_type, schema)
 
 
-def _refuse_tuple_memberships(condition: Condition) -> None:
-    """Refuse ``cols(...).is_in`` outside a source's restriction (ITL-2242)."""
+def _refuse_restriction_only_nodes(condition: Condition) -> None:
+    """Refuse ``cols(...).is_in`` (ITL-2242) and ``col(c).in_ranges`` (ITL-2245)
+    outside a source's restriction."""
     for membership in condition.tuple_memberships():
         columns = ", ".join(repr(path.column) for path in membership.paths)
         raise TypeError(
             f"cols({columns}).is_in(...) is taken only by a source's where() "
             "(SpiralDBTableSource, PollingSource); to keep the rows whose columns together are one of several "
             "tuples here, semi-join with a source of the wanted tuples"
+        )
+    for ranges in condition.range_memberships():
+        raise TypeError(
+            f"col({ranges.path.column!r}).in_ranges(...) is taken only by a source's "
+            "where() (SpiralDBTableSource, PollingSource); to keep the rows in several "
+            f"ranges here, write an or (|) of col({ranges.path.column!r}).between(...) "
+            "(or of >= and < comparisons)"
         )
 
 
@@ -742,9 +789,10 @@ def check_condition_columns(
     Raises:
         ValueError: If a column is missing (the message lists the columns there are).
         TypeError: If a value is not of its column's Python type, or the condition
-            holds a tuple membership (``cols(...).is_in``).
+            holds a tuple membership (``cols(...).is_in``) or a range membership
+            (``col(c).in_ranges``).
     """
-    _refuse_tuple_memberships(condition)
+    _refuse_restriction_only_nodes(condition)
     for term in condition.terms():
         paths = [term.path]
         if isinstance(term.value, ColumnOperand):
@@ -843,8 +891,11 @@ def is_range_type(arrow_type: pa.DataType) -> bool:
 _RESTRICTION_FORMS = (
     "where takes equalities (column=value), membership (col(c).is_in(values)), "
     "tuple membership (cols(a, b).is_in(tuples)), "
-    "and ranges (col(c) >= a, col(c) < b, "
-    "col(c).between(a, b)), all of which must hold"
+    "several windows of one column (col(c).in_ranges(rows, by=..., closed=...), "
+    "or the same written as an or (|) of ranges on that column, each alternative one "
+    "lower and one upper bound on it, optionally with equalities on the same other "
+    "columns), and ranges (col(c) >= a, col(c) < b, col(c).between(a, b)), all of "
+    "which must hold"
 )
 _TO_FILTER = (
     "Filter the stream instead, as a step of the pipeline: source.filter(...) with the "
@@ -879,6 +930,17 @@ def check_restriction(condition: Condition, schema: pa.Schema) -> None:
         if isinstance(node, TupleMembership):
             _check_tuple_restriction(node, schema)
             continue
+        if isinstance(node, RangeMembership):
+            _check_range_restriction(node, schema)
+            continue
+        if isinstance(node, AnyOf):
+            # A source's where() normalises an or of ranges (restriction_form); one
+            # reaching here is of another shape, and the error says which.
+            _ranges_of_alternatives(node)
+            raise TypeError(
+                f"{_RESTRICTION_FORMS}; {condition} holds an or (|) not normalised "
+                "into col(c).in_ranges: give it to a source's where()"
+            )
         if not (
             isinstance(node, Term)
             and not node.path.fields
@@ -953,6 +1015,46 @@ def _check_tuple_restriction(node: TupleMembership, schema: pa.Schema) -> None:
             check_float_equality(path.column, member)
 
 
+def _check_range_restriction(node: RangeMembership, schema: pa.Schema) -> None:
+    """Check a ``col(c).in_ranges`` restriction against a table's columns (ITL-2245).
+
+    Every column must be a plain column of the table; the ranged column takes a range
+    (``is_range_type``: integer, timestamp or date; float ranges are refused for now,
+    ITL-1477); every bound passes ``check_value_for_column`` exactly; every ``by``
+    value as for ``cols(...).is_in`` (exactly, and neither ``-0.0`` nor a NaN).
+    """
+    paths = (*node.by, node.path)
+    unknown = [p.column for p in paths if p.column not in schema.names]
+    if unknown:
+        raise ValueError(
+            f"where names columns that the table does not have: {unknown}. "
+            f"Columns: {schema.names}"
+        )
+    column = node.path.column
+    field = schema.field(column)
+    if not is_range_type(field.type):
+        raise TypeError(
+            f"column {column!r} holds {field.type}; where takes a range of an "
+            f"integer, timestamp or date column only. {_TO_FILTER}"
+        )
+    width = len(node.by)
+    for row in node.rows:
+        for bound in row[width:]:
+            try:
+                check_value_for_column(bound, field, require_exact=True)
+            except TypeError as exc:
+                raise TypeError(f"column {column!r} {exc}") from exc
+    for index, path in enumerate(node.by):
+        by_field = schema.field(path.column)
+        for row in node.rows:
+            member = row[index]
+            try:
+                check_value_for_column(member, by_field, require_exact=True)
+            except TypeError as exc:
+                raise TypeError(f"column {path.column!r} {exc}") from exc
+            check_float_equality(path.column, member)
+
+
 def _matched_by_bits(value: object) -> bool:
     """Return whether ``value`` is a float the table system and Orcapod match apart."""
     return isinstance(value, float) and (
@@ -998,6 +1100,12 @@ def check_float_equalities(
                 for node in argument.root.children
                 if isinstance(node, TupleMembership)
                 for index, path in enumerate(node.paths)
+            )
+            given.extend(
+                (path.column, tuple(row[index] for row in node.rows))
+                for node in argument.root.children
+                if isinstance(node, RangeMembership)
+                for index, path in enumerate(node.by)
             )
         elif isinstance(argument, Mapping):
             given.extend(argument.items())
@@ -1191,6 +1299,56 @@ class ColumnRef:
             (Term(self._path, ">=", low), Term(self._path, "<=", high))
         )
 
+    def in_ranges(
+        self,
+        ranges: Iterable[Sequence[object]],
+        *,
+        by: str | Sequence[str] = (),
+        closed: RangeClosed,
+    ) -> Condition:
+        """Return the condition that the value lies in one of several windows (ITL-2245).
+
+        ``col("t").in_ranges([(a1, b1), (a2, b2)], closed="left")`` keeps the rows with
+        ``a1 <= t < b1`` or ``a2 <= t < b2``. With ``by``, each row of ``ranges`` starts
+        with one value per ``by`` column and the window applies to the rows with those
+        values: ``col("t").in_ranges({("s1", a1, b1), ("s2", a2, b2)}, by="session",
+        closed="left")``. A row whose ``by`` values no window names is not kept. Only a
+        source's ``where()`` takes the condition (``SpiralDBTableSource``,
+        ``PollingSource``); ``Filter`` refuses it. A source's ``where()`` reads an or
+        (``|``) of ranges of one column as this same condition.
+
+        ``ranges`` is a set: order and repeats do not count, and windows of one prefix
+        that overlap, or touch (unless ``closed`` is ``"none"``), are merged into one,
+        so two spellings of one union are one condition. Integers are not merged by
+        adjacency (``[1, 3]`` and ``[4, 5]`` stay two windows). When one window is left,
+        the condition is the plain terms: the ``by`` equalities and two bounds.
+
+        Args:
+            ranges: Rows ``(*by values, low, high)`` (tuples or lists), the ``by`` values
+                in the order the ``by`` columns are named. The bounds are of one type
+                across every row: ``int``, ``datetime.datetime`` (all aware or all
+                naive) or ``datetime.date`` (a ``float`` is refused by the source, for
+                now: ITL-1477). Each ``by`` value follows the rules of ``col(c).is_in``.
+            by: The prefix column, or several (a set: their order never counts).
+            closed: Which ends a window includes, required: ``"left"`` (``low <= v <
+                high``, the usual choice for windows placed one after another),
+                ``"both"``, ``"right"`` or ``"none"``.
+
+        Returns:
+            The condition.
+
+        Raises:
+            ValueError: If ``ranges`` is empty, a row has the wrong number of values,
+                a value is ``None``, a bound is a NaN, a window's low end is above its
+                high end, a window is empty (``low == high`` unless ``closed`` is
+                ``"both"``), ``closed`` is not one of the four names, or ``by`` repeats
+                a column or names the ranged one.
+            TypeError: If ``ranges`` or a row is not a collection, the reference is a
+                struct field, or a value is not of a supported type, the bounds mix
+                types, or one ``by`` column's values mix types.
+        """
+        return _range_condition(self._path, ranges, by, closed)
+
     def is_null(self) -> Condition:
         """Return the condition that the value is null (a null struct makes its fields null)."""
         return Condition._of_children((Term(self._path, "is_null", None),))  # pyright: ignore[reportPrivateUsage]  # one module
@@ -1287,6 +1445,187 @@ class ColumnRef:
         return f"col({self._path.column!r})" + "".join(
             f".field({name!r})" for name in self._path.fields
         )
+
+
+_RANGE_BOUND_TYPES: tuple[type, ...] = (int, float, datetime, date)
+"""The exact types an ``in_ranges`` bound may have (``float`` is refused by the source's
+check, for now: ITL-1477)."""
+
+
+def _window_text(closed: RangeClosed, low: object, high: object) -> str:
+    """Return a window as ``[low, high)``, its brackets showing ``closed``."""
+    opening = "[" if closed in ("left", "both") else "("
+    closing = "]" if closed in ("both", "right") else ")"
+    return (
+        f"{opening}{_canonical_display(low)!r}, {_canonical_display(high)!r}{closing}"
+    )
+
+
+def _range_condition(
+    path: FieldPath,
+    ranges: Iterable[Sequence[object]],
+    by: str | Sequence[str],
+    closed: object,
+) -> Condition:
+    """Build ``col(path).in_ranges(ranges, by=by, closed=closed)`` (ITL-2245)."""
+    name = path.text()
+    shown = f"col({name!r}).in_ranges"
+    if path.fields:
+        raise TypeError(
+            f"{shown}: in_ranges takes a column, not a field of a struct column"
+        )
+    if closed not in _CLOSED_KINDS:
+        raise ValueError(
+            f"{shown}: closed is one of {list(_CLOSED_KINDS)} ('left' is low <= v < "
+            f"high), got {closed!r}"
+        )
+    kind = cast("RangeClosed", closed)
+    by_names: tuple[str, ...] = (by,) if isinstance(by, str) else tuple(by)
+    for column in by_names:
+        if not isinstance(column, str):  # pyright: ignore[reportUnnecessaryIsInstance]  # a user value
+            raise TypeError(
+                f"{shown}: by names columns by string, got {column!r} "
+                f"({type(column).__name__})"
+            )
+        if not column:
+            raise ValueError(f"{shown}: a by column name is not empty")
+    if len(set(by_names)) != len(by_names):
+        raise ValueError(f"{shown}: by names each column once, got {list(by_names)}")
+    if path.column in by_names:
+        raise ValueError(
+            f"{shown}: by names the ranged column {path.column!r}; by holds the other "
+            "columns whose values each window applies to"
+        )
+    if isinstance(ranges, (str, bytes)) or not isinstance(ranges, Iterable):  # pyright: ignore[reportUnnecessaryIsInstance]  # a user value
+        raise TypeError(
+            f"{shown}: ranges is a collection of rows (*by values, low, high), such as "
+            f"[(0, 10), (20, 30)], not {ranges!r}"
+        )
+    width = len(by_names)
+    order = sorted(range(width), key=lambda i: by_names[i])
+    by_types: list[type | None] = [None] * width
+    bound_type: type | None = None
+    bound_aware: bool | None = None
+    # Each prefix (by values, as hash keys) to its held values and its windows.
+    groups: dict[
+        tuple[object, ...], tuple[tuple[object, ...], list[tuple[Any, Any]]]
+    ] = {}
+    count = 0
+    for row in ranges:
+        if not isinstance(row, (tuple, list)):
+            raise TypeError(
+                f"{shown}: each row is a tuple of {width + 2} values (*by values, low, "
+                f"high), got {row!r}"
+            )
+        if len(row) != width + 2:
+            raise ValueError(
+                f"{shown}: each row holds {width + 2} values ("
+                + "".join(f"{c}, " for c in by_names)
+                + f"low, high), got {tuple(row)!r}"
+            )
+        count += 1
+        values: list[object] = []
+        for index, (column, given) in enumerate(
+            zip(by_names, row[:width], strict=True)
+        ):
+            value = _checked_value(column, given)
+            first = by_types[index] or type(value)
+            by_types[index] = first
+            if type(value) is not first and not (
+                first in (int, float) and type(value) in (int, float)
+            ):
+                raise TypeError(
+                    f"{shown}: the values of by column {column!r} must be of one type "
+                    f"or a mix of int and float; got {first.__name__} and {value!r} "
+                    f"({type(value).__name__})"
+                )
+            values.append(value)
+        low, high = (
+            _checked_value(name, row[width]),
+            _checked_value(name, row[width + 1]),
+        )
+        for end in (low, high):
+            if type(end) not in _RANGE_BOUND_TYPES:
+                raise TypeError(
+                    f"{shown}: a window's ends are int, datetime.datetime or "
+                    f"datetime.date values; got {end!r} ({type(end).__name__})"
+                )
+            if isinstance(end, float) and end != end:
+                raise ValueError(f"{shown}: a NaN is not an end of a window")
+            bound_type = bound_type or type(end)
+            if type(end) is not bound_type:
+                raise TypeError(
+                    f"{shown}: every window's ends are of one type; got "
+                    f"{bound_type.__name__} and {end!r} ({type(end).__name__})"
+                )
+            if isinstance(end, datetime):
+                aware = end.utcoffset() is not None
+                if bound_aware is None:
+                    bound_aware = aware
+                elif aware != bound_aware:
+                    raise TypeError(
+                        f"{shown}: the window ends mix aware and naive datetimes; "
+                        f"got {end!r}"
+                    )
+        if bool(low > high):  # pyright: ignore[reportOperatorIssue]  # one checked type
+            raise ValueError(
+                f"{shown}: the window {_window_text(kind, low, high)} has its low end "
+                "above its high end, so it matches no row"
+            )
+        if low == high and kind != "both":
+            raise ValueError(
+                f"{shown}: the window {_window_text(kind, low, high)} is empty, so it "
+                "matches no row (a single value is a window under closed='both')"
+            )
+        held = tuple(values[i] for i in order)
+        key = tuple(_condition_hash_key(v) for v in held)
+        group = groups.get(key)
+        if group is None:
+            groups[key] = (held, [(low, high)])
+        else:
+            if any(_matched_by_bits(v) for v in held):
+                # A source must be able to refuse -0.0 even when 0.0 was given first.
+                group = (held, group[1])
+                groups[key] = group
+            group[1].append((low, high))
+    if not count:
+        raise ValueError(
+            f"{shown}: in_ranges needs at least one window (no window matches no row)"
+        )
+    touching = kind != "none"
+    rows: list[tuple[object, ...]] = []
+    for held, windows in sorted(
+        groups.values(),
+        key=lambda group: json.dumps([_canonical_value(v) for v in group[0]]),
+    ):
+        windows.sort()
+        merged: list[list[Any]] = []
+        for low, high in windows:
+            if merged and (low < merged[-1][1] or (touching and low == merged[-1][1])):
+                if high > merged[-1][1]:
+                    merged[-1][1] = high
+                continue
+            merged.append([low, high])
+        rows.extend((*held, low, high) for low, high in merged)
+    by_paths = tuple(FieldPath(by_names[i]) for i in order)
+    if len(rows) == 1:
+        # One window is a range: the by equalities and two bounds.
+        *prefix, low, high = rows[0]
+        lower: Operator = ">=" if kind in ("left", "both") else ">"
+        upper: Operator = "<=" if kind in ("both", "right") else "<"
+        return Condition._of_children(  # pyright: ignore[reportPrivateUsage]  # one module
+            (
+                *(
+                    Term(by_path, EQUALS, value)
+                    for by_path, value in zip(by_paths, prefix, strict=True)
+                ),
+                Term(path, lower, low),
+                Term(path, upper, high),
+            )
+        )
+    return Condition._of_children(  # pyright: ignore[reportPrivateUsage]  # one module
+        (RangeMembership(path, by_paths, kind, tuple(rows)),)
+    )
 
 
 def _as_condition(value: object) -> Condition | None:
@@ -1525,14 +1864,188 @@ def where_condition(
             ordered.append(argument)
     keywords = split(columns)
     if all(part is None for part in ordered):
-        return Condition.of(*conditions, **columns)
+        return restriction_form(Condition.of(*conditions, **columns))
 
     if scalar_positions:
         # Check repeated scalar values across all mappings and keywords together.
         equalities = Condition.of(*scalar_mappings, **keywords).equalities
         for index, column in scalar_positions.items():
             ordered[index] = col(column) == equalities[column]
-    return Condition.of(*ordered)
+    return restriction_form(Condition.of(*ordered))
+
+
+def restriction_form(condition: Condition) -> Condition:
+    """Return ``condition`` as a source's restriction holds it (ITL-2245).
+
+    Each or (``|``) among its requirements that is an or of ranges of one column
+    becomes the condition ``col(c).in_ranges(...)`` builds: every alternative one lower
+    bound (``>=`` or ``>``) and one upper bound (``<`` or ``<=``) on ``c``, and
+    equalities on the same other columns (the ``by`` columns), its ends taken from the
+    operators (``>=`` and ``<`` are ``closed="left"``). So the two spellings give one
+    condition, with one text and one saved form. Every other requirement is kept as
+    it is. Outside a restriction nothing is normalised: ``a | b`` stays an or, which
+    ``Filter`` takes as it is.
+
+    Args:
+        condition: The condition a source's ``where()`` was given.
+
+    Returns:
+        The condition in its restriction form.
+
+    Raises:
+        TypeError: If an or is of any other shape; the message says what it found.
+        ValueError: If an alternative's window is empty or reversed.
+    """
+    if not any(isinstance(node, AnyOf) for node in condition.root.children):
+        return condition
+    result = Condition()
+    for node in condition.root.children:
+        part = (
+            _ranges_of_alternatives(node)
+            if isinstance(node, AnyOf)
+            else Condition._of_children((node,))  # pyright: ignore[reportPrivateUsage]  # one module
+        )
+        result = result.combined(part)
+    return result
+
+
+_CLOSED_OF_OPERATORS: dict[tuple[str, str], RangeClosed] = {
+    (">=", "<"): "left",
+    (">=", "<="): "both",
+    (">", "<="): "right",
+    (">", "<"): "none",
+}
+"""The ends of a window from the operators of its lower and upper bound."""
+
+
+def _refused_or(reason: str) -> TypeError:
+    """Return the refusal of an or (``|``) that is not an or of ranges of one column."""
+    return TypeError(
+        f"{_RESTRICTION_FORMS}; this or (|) is not one: {reason}. {_TO_FILTER}"
+    )
+
+
+def _ranges_of_alternatives(node: AnyOf) -> Condition:
+    """Return the ``in_ranges`` condition an or of ranges of one column states.
+
+    Raises:
+        TypeError: If the or is of any other shape (``_refused_or``).
+        ValueError: If an alternative's window is empty or reversed.
+    """
+    parsed: list[tuple[str, Term, Term, dict[str, object], str]] = []
+    equality_only: list[Term] = []
+    for option in node.children:
+        shown = _node_text(option)
+        children = option.children if isinstance(option, AllOf) else (option,)
+        lowers: list[Term] = []
+        uppers: list[Term] = []
+        equalities: dict[str, object] = {}
+        for child in children:
+            if isinstance(child, AnyOf):
+                raise _refused_or(
+                    f"the alternative {shown} holds another or; an or inside an "
+                    "alternative is not distributed: write each alternative out"
+                )
+            if isinstance(child, (TupleMembership, RangeMembership)) or (
+                isinstance(child, Term) and child.operator == "is_in"
+            ):
+                raise _refused_or(
+                    f"the alternative {shown} holds a membership (is_in, cols(...).is_in "
+                    "or in_ranges); an alternative takes bounds and equalities only"
+                )
+            if (
+                not isinstance(child, Term)
+                or child.path.fields
+                or isinstance(child.value, ColumnOperand)
+                or not (child.operator == EQUALS or child.operator in ORDER_COMPARISONS)
+            ):
+                raise _refused_or(
+                    f"the alternative {shown} holds {_node_text(child)}, which is not a "
+                    "bound or an equality of a column and a value"
+                )
+            column = child.path.column
+            if child.operator in (">", ">="):
+                lowers.append(child)
+            elif child.operator in ("<", "<="):
+                uppers.append(child)
+            elif column in equalities and not _same_condition_value(
+                equalities[column], child.value
+            ):
+                raise _refused_or(
+                    f"the alternative {shown} requires {column!r} to equal two values"
+                )
+            else:
+                equalities[column] = child.value
+        if not lowers and not uppers:
+            if len(children) == 1:
+                assert isinstance(children[0], Term)
+                equality_only.append(children[0])
+                continue
+            raise _refused_or(f"the alternative {shown} has no range")
+        bounded = sorted({t.path.column for t in (*lowers, *uppers)})
+        if len(bounded) > 1:
+            raise _refused_or(
+                f"the alternative {shown} bounds two columns, {bounded[0]!r} and "
+                f"{bounded[1]!r}; every alternative bounds one column"
+            )
+        if len(lowers) != 1 or len(uppers) != 1:
+            side = "lower" if len(lowers) > 1 else "upper"
+            raise _refused_or(
+                f"the alternative {shown} has two {side} bounds"
+                if len(lowers) > 1 or len(uppers) > 1
+                else f"the alternative {shown} has only one bound; each alternative "
+                "needs a lower bound (>= or >) and an upper bound (< or <=)"
+            )
+        (ranged,) = bounded
+        if ranged in equalities:
+            raise _refused_or(
+                f"the alternative {shown} also requires {ranged!r}, the column it "
+                "bounds, to equal a value"
+            )
+        parsed.append((ranged, lowers[0], uppers[0], equalities, shown))
+    if equality_only:
+        columns = sorted({t.path.column for t in equality_only})
+        if not parsed and len(columns) == 1:
+            raise _refused_or(
+                f"an or of equalities of one column is a membership: write "
+                f"col({columns[0]!r}).is_in([...])"
+            )
+        raise _refused_or(
+            f"the alternative {_node_text(equality_only[0])} has no range"
+        )
+    columns = sorted({entry[0] for entry in parsed})
+    if len(columns) > 1:
+        raise _refused_or(
+            f"the alternatives range over different columns, {columns[0]!r} and "
+            f"{columns[1]!r}; an or of ranges takes one column"
+        )
+    by_sets = sorted({tuple(sorted(entry[3])) for entry in parsed})
+    if len(by_sets) > 1:
+        raise _refused_or(
+            f"the alternatives fix different columns by equality: {list(by_sets[0])} "
+            f"and {list(by_sets[1])}; every alternative fixes the same ones"
+        )
+    kinds: dict[RangeClosed, str] = {}
+    for _, lower, upper, _, shown in parsed:
+        kinds.setdefault(_CLOSED_OF_OPERATORS[(lower.operator, upper.operator)], shown)
+    if len(kinds) > 1:
+        (first, first_shown), (second, second_shown) = list(kinds.items())[:2]
+        raise _refused_or(
+            f"the alternatives mix ends: {first_shown} is closed={first!r}, "
+            f"{second_shown} closed={second!r}; every alternative takes the same "
+            "operators (>= and < is closed='left'), or use col(c).in_ranges"
+        )
+    (closed,) = kinds
+    by = by_sets[0]
+    return _range_condition(
+        FieldPath(columns[0]),
+        [
+            (*(equalities[name] for name in by), lower.value, upper.value)
+            for _, lower, upper, equalities, _ in parsed
+        ],
+        by,
+        closed,
+    )
 
 
 def same_node(a: Node, b: Node) -> bool:
@@ -1545,6 +2058,13 @@ def same_node(a: Node, b: Node) -> bool:
         return _same_term(a, b)
     if isinstance(a, TupleMembership) and isinstance(b, TupleMembership):
         return a.paths == b.paths and _tuple_row_keys(a) == _tuple_row_keys(b)
+    if isinstance(a, RangeMembership) and isinstance(b, RangeMembership):
+        return (
+            a.path == b.path
+            and a.by == b.by
+            and a.closed == b.closed
+            and _tuple_row_keys(a) == _tuple_row_keys(b)
+        )
     if isinstance(a, Negation) and isinstance(b, Negation):
         return same_node(a.child, b.child)
     if (isinstance(a, AllOf) and isinstance(b, AllOf)) or (
@@ -1797,19 +2317,27 @@ class Condition:
                 names.add(term.value.path.column)
         for membership in self.tuple_memberships():
             names.update(path.column for path in membership.paths)
+        for ranges in self.range_memberships():
+            names.add(ranges.path.column)
+            names.update(path.column for path in ranges.by)
         return frozenset(names)
 
     def terms(self) -> Iterator[Term]:
         """Yield every term of the tree, depth first, in the order given.
 
-        A ``TupleMembership`` (``cols(...).is_in``) is not a term: see
-        ``tuple_memberships``.
+        A ``TupleMembership`` (``cols(...).is_in``) and a ``RangeMembership``
+        (``col(c).in_ranges``) are not terms: see ``tuple_memberships`` and
+        ``range_memberships``.
         """
         return _terms_of(self._root)
 
     def tuple_memberships(self) -> Iterator[TupleMembership]:
         """Yield every ``TupleMembership`` of the tree (``cols(...).is_in``), depth first."""
-        return _tuple_memberships_of(self._root)
+        return _nodes_of(self._root, TupleMembership)
+
+    def range_memberships(self) -> Iterator[RangeMembership]:
+        """Yield every ``RangeMembership`` of the tree (``col(c).in_ranges``), depth first."""
+        return _nodes_of(self._root, RangeMembership)
 
     def _node(self) -> Node:
         """Return the condition as one node: its one child, or its ``AllOf``."""
@@ -1872,8 +2400,16 @@ class Condition:
         options: list[Node] = []
         for node in (self._node(), other._node()):
             for option in node.children if isinstance(node, AnyOf) else (node,):
-                if not any(same_node(option, kept) for kept in options):
+                duplicate = next(
+                    (i for i, kept in enumerate(options) if same_node(option, kept)),
+                    None,
+                )
+                if duplicate is None:
                     options.append(option)
+                elif _has_negative_zero(option):
+                    # Keep -0.0 for a source to refuse (an or of ranges becomes a
+                    # restriction); a filter compares it as 0.0 either way.
+                    options[duplicate] = option
         if len(options) == 1:
             # Preserve signed-zero membership evidence when equivalent operands
             # simplify to one condition, just as when AND deduplicates them.
@@ -2069,13 +2605,17 @@ def _node_hash_key(node: Node) -> object:
         return ("term", node.path, node.operator, key)
     if isinstance(node, TupleMembership):
         return ("tuple_in", node.paths, _tuple_row_keys(node))
+    if isinstance(node, RangeMembership):
+        return ("in_ranges", node.path, node.by, node.closed, _tuple_row_keys(node))
     if isinstance(node, Negation):
         return ("not", _node_hash_key(node.child))
     kind = "all" if isinstance(node, AllOf) else "any"
     return (kind, frozenset(_node_hash_key(child) for child in node.children))
 
 
-def _tuple_row_keys(node: TupleMembership) -> frozenset[tuple[object, ...]]:
+def _tuple_row_keys(
+    node: TupleMembership | RangeMembership,
+) -> frozenset[tuple[object, ...]]:
     """Return the rows of ``node`` as hash keys, consistent with ``_same_condition_value``."""
     return frozenset(tuple(_condition_hash_key(v) for v in row) for row in node.rows)
 
@@ -2105,6 +2645,11 @@ def _membership_has_negative_zero(node: Node) -> bool:
     """Return whether the membership includes a negative zero supplied by the caller."""
     if isinstance(node, TupleMembership):
         return any(v == 0.0 and _matched_by_bits(v) for row in node.rows for v in row)
+    if isinstance(node, RangeMembership):
+        width = len(node.by)
+        return any(
+            v == 0.0 and _matched_by_bits(v) for row in node.rows for v in row[:width]
+        )
     return (
         isinstance(node, Term)
         and node.operator == "is_in"
@@ -2113,11 +2658,21 @@ def _membership_has_negative_zero(node: Node) -> bool:
     )
 
 
+def _has_negative_zero(node: Node) -> bool:
+    """Return whether ``node`` requires a column to equal ``-0.0`` (an equality, a
+    membership or a prefix value), anywhere in an ``AllOf``."""
+    if isinstance(node, AllOf):
+        return any(_has_negative_zero(child) for child in node.children)
+    if isinstance(node, Term) and node.operator == EQUALS:
+        return node.value == 0.0 and _matched_by_bits(node.value)
+    return _membership_has_negative_zero(node)
+
+
 def _terms_of(node: Node) -> Iterator[Term]:
     """Yield the terms of ``node``, depth first, in the order given."""
     if isinstance(node, Term):
         yield node
-    elif isinstance(node, TupleMembership):
+    elif isinstance(node, (TupleMembership, RangeMembership)):
         return
     elif isinstance(node, Negation):
         yield from _terms_of(node.child)
@@ -2126,15 +2681,18 @@ def _terms_of(node: Node) -> Iterator[Term]:
             yield from _terms_of(child)
 
 
-def _tuple_memberships_of(node: Node) -> Iterator[TupleMembership]:
-    """Yield the tuple memberships of ``node``, depth first, in the order given."""
-    if isinstance(node, TupleMembership):
+_N = TypeVar("_N", TupleMembership, RangeMembership)
+
+
+def _nodes_of(node: Node, kind: type[_N]) -> Iterator[_N]:
+    """Yield the nodes of ``kind`` in ``node``, depth first, in the order given."""
+    if isinstance(node, kind):
         yield node
     elif isinstance(node, Negation):
-        yield from _tuple_memberships_of(node.child)
-    elif not isinstance(node, Term):
+        yield from _nodes_of(node.child, kind)
+    elif isinstance(node, (AllOf, AnyOf)):
         for child in node.children:
-            yield from _tuple_memberships_of(child)
+            yield from _nodes_of(child, kind)
 
 
 # -----------------------------------------------------------------------------
@@ -2209,6 +2767,14 @@ def _canonical_node(node: Node) -> tuple[object, ...]:
                 tuple(_canonical_value(v) for v in row) for row in node.rows
             ),
         )
+    if isinstance(node, RangeMembership):
+        return (
+            "in_ranges",
+            _canonical_path(node.path),
+            tuple(_canonical_path(path) for path in node.by),
+            node.closed,
+            tuple(tuple(_canonical_value(v) for v in row) for row in node.rows),
+        )
     if isinstance(node, Negation):
         return ("not", _canonical_node(node.child))
     kind = AllOf if isinstance(node, AllOf) else AnyOf
@@ -2274,6 +2840,8 @@ def _node_text(node: Node, canonical: bool = False) -> str:
         if len(shown) < len(ordered):
             rows += f", ... ({len(ordered)} tuples)"
         return f"({columns}) in [{rows}]"
+    if isinstance(node, RangeMembership):
+        return _range_membership_text(node)
     if isinstance(node, Negation):
         return f"not ({_node_text(node.child, canonical)})"
     word = " and " if isinstance(node, AllOf) else " or "
@@ -2286,6 +2854,43 @@ _TEXT_TUPLES = 20
 
 _TEXT_EXAMPLES = 3
 """The tuples ``text()`` shows of a summarized tuple membership, before the count."""
+
+
+def _range_membership_text(node: RangeMembership) -> str:
+    """Return ``t in ranges [a, b), [c, d)`` or, with ``by``, ``t in ranges by
+    session: 's1': [a, b), [c, d); 's2': [e, f)``; past ``_TEXT_TUPLES`` windows, the
+    first ``_TEXT_EXAMPLES`` and a count."""
+    width = len(node.by)
+    shown = node.rows if len(node.rows) <= _TEXT_TUPLES else node.rows[:_TEXT_EXAMPLES]
+    by_prefix: dict[tuple[object, ...], list[str]] = {}
+    for row in shown:
+        by_prefix.setdefault(tuple(row[:width]), []).append(
+            _window_text(node.closed, row[width], row[width + 1])
+        )
+    if width:
+        names = ", ".join(path.text() for path in node.by)
+        heading = f"by {names}" if width == 1 else f"by ({names})"
+
+        def prefix_text(prefix: tuple[object, ...]) -> str:
+            values = [repr(_canonical_display(v)) for v in prefix]
+            return values[0] if width == 1 else f"({', '.join(values)})"
+
+        body = "; ".join(
+            f"{prefix_text(prefix)}: {', '.join(windows)}"
+            for prefix, windows in by_prefix.items()
+        )
+        text = f"{node.path.text()} in ranges {heading}: {body}"
+    else:
+        text = f"{node.path.text()} in ranges " + ", ".join(
+            window for windows in by_prefix.values() for window in windows
+        )
+    if len(shown) < len(node.rows):
+        prefixes = len(
+            {tuple(_condition_hash_key(v) for v in row[:width]) for row in node.rows}
+        )
+        over = f" over {prefixes} prefixes" if width else ""
+        text += f", ... ({len(node.rows)} ranges{over})"
+    return text
 
 
 def _canonical_rows(node: TupleMembership) -> list[tuple[object, ...]]:
@@ -2317,6 +2922,16 @@ def _node_to_config(node: Node) -> dict[str, object]:
             "rows": [
                 [_condition_value_to_config(v) for v in row]
                 for row in _canonical_rows(node)
+            ],
+        }
+    if isinstance(node, RangeMembership):
+        return {
+            **_path_to_config(node.path),
+            "op": "in_ranges",
+            "by": [_path_to_config(path) for path in node.by],
+            "closed": node.closed,
+            "ranges": [
+                [_condition_value_to_config(v) for v in row] for row in node.rows
             ],
         }
     saved = {**_path_to_config(node.path), "op": node.operator}
@@ -2364,6 +2979,36 @@ def _tuple_membership_from_config(saved: Mapping[str, object]) -> Condition:
     )
 
 
+def _range_membership_from_config(saved: Mapping[str, object]) -> Condition:
+    """Return the ``col(c).in_ranges(...)`` condition ``_node_to_config`` wrote."""
+    keys = {"column", "fields", "op", "by", "closed", "ranges"}
+    by, ranges = saved.get("by"), saved.get("ranges")
+    if (
+        set(saved) != keys
+        or not isinstance(by, list)
+        or not isinstance(ranges, list)
+        or not ranges
+        or not all(isinstance(row, list) for row in ranges)  # pyright: ignore[reportUnknownVariableType]  # checked here
+    ):
+        raise ValueError(
+            "a saved range membership is {'column': c, 'fields': [], 'op': "
+            "'in_ranges', 'by': [{'column': ..., 'fields': []}, ...], 'closed': ..., "
+            f"'ranges': [[...], ...]}}; got {dict(saved)!r}"
+        )
+    path = _path_from_config(saved)
+    by_paths = [_path_from_config(entry) for entry in by]  # pyright: ignore[reportUnknownVariableType]  # checked by _path_from_config
+    if path.fields or any(p.fields for p in by_paths):
+        raise ValueError(
+            f"a saved range membership names plain columns only; got {dict(saved)!r}"
+        )
+    return _range_condition(
+        path,
+        [tuple(_condition_value_from_config(v) for v in row) for row in ranges],  # pyright: ignore[reportUnknownVariableType, reportUnknownArgumentType]  # checked lists
+        [p.column for p in by_paths],
+        saved.get("closed"),
+    )
+
+
 def _condition_from_config(saved: object) -> Condition:
     """Return the condition of the node ``_node_to_config`` wrote, rebuilt through the
     builders (``col``, ``&``, ``|``, ``~``), so every construction check applies."""
@@ -2385,6 +3030,8 @@ def _condition_from_config(saved: object) -> Condition:
             return combined
     if "columns" in saved:
         return _tuple_membership_from_config(saved)
+    if saved.get("op") == "in_ranges":
+        return _range_membership_from_config(saved)
     path = _path_from_config(saved)
     ref = ColumnRef(path.column, path.fields)
     operator = saved.get("op")
