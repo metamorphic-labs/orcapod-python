@@ -18,6 +18,10 @@ one request. Then, all at the same snapshot:
 The table is dropped at the end, also after a failure. Every printed line passes
 through ``redact``, which removes the project, the dataset, the table name and id.
 
+Only standard output is redacted: standard error names the table each run creates
+and drops (``CREATED``, ``DROPPED``), so a table left by a crash can be dropped by
+hand. The committed outputs are standard output only.
+
 Usage (from the repository root, with a workload sign-in in the environment and the
 test project's id in ``PROBE_PROJECT``)::
 
@@ -65,6 +69,7 @@ _SECRETS: list[str] = []
 
 
 def redact(text: str) -> str:
+    """Return ``text`` with every identifier of the table replaced by ``<redacted>``."""
     for secret in _SECRETS:
         if secret:
             text = text.replace(secret, "<redacted>")
@@ -72,15 +77,24 @@ def redact(text: str) -> str:
 
 
 def say(*parts: object) -> None:
+    """Print ``parts``, joined by spaces, redacted, to standard output."""
     print(redact(" ".join(str(p) for p in parts)), flush=True)
 
 
 def rss_mib() -> float:
+    """Return this process's peak resident memory in MiB."""
     peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
     return peak / (1024 * 1024) if sys.platform == "darwin" else peak / 1024
 
 
 def rows_for(b_residue: int, generation: int) -> pa.Table:
+    """Return the rows one write holds.
+
+    Args:
+        b_residue: The write's index: with ``LAYOUT`` ``"overlapping"`` the keys with
+            ``b % WRITES`` equal to it, with ``"disjoint"`` its run of ``a`` values.
+        generation: The ``gen`` value of every row.
+    """
     a, b, gen = [], [], []
     for ai in range(A_VALUES):
         for bi in range(B_VALUES):
@@ -104,6 +118,17 @@ def rows_for(b_residue: int, generation: int) -> pa.Table:
 
 
 def timed_read(label: str, make_reader: Any) -> dict[str, Any]:
+    """Read every batch of one reader, timing it, and print one line about it.
+
+    A failure is reported with the rows read before it, never raised.
+
+    Args:
+        label: What the read is, for the line printed.
+        make_reader: Called with no argument; returns an iterable of record batches.
+
+    Returns:
+        The rows read, the seconds taken and the error text (``None`` for none).
+    """
     start = time.perf_counter()
     rows = 0
     returned = 0
@@ -127,6 +152,7 @@ def timed_read(label: str, make_reader: Any) -> dict[str, Any]:
 
 
 def main() -> None:
+    """Build the table, take the measurements and drop the table."""
     project_id = os.environ.get("PROBE_PROJECT", "")
     if not project_id:
         raise SystemExit(

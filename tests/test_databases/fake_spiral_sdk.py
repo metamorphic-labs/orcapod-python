@@ -1033,6 +1033,30 @@ def or_(left: FakePredicate, right: FakePredicate) -> FakePredicate:
     return FakePredicate((), ((left, right),))
 
 
+def _only_keys(predicate: FakePredicate, keys: Sequence[str]) -> bool:
+    """Return whether every comparison of ``predicate``, at every depth, is on a key
+    column."""
+    return all(term[0] in keys for term in predicate.terms) and all(
+        _only_keys(left, keys) and _only_keys(right, keys)
+        for left, right in predicate.disjunctions
+    )
+
+
+def _on_keys(predicate: FakePredicate, keys: Sequence[str]) -> FakePredicate:
+    """Return the part of ``predicate`` on key columns (``fragment_row_budget``): its
+    comparisons of key columns, and each disjunction all of whose branches compare
+    key columns only. A disjunction with a value comparison in any branch is left out
+    whole: one branch alone would leave out rows the filter admits."""
+    return FakePredicate(
+        tuple(term for term in predicate.terms if term[0] in keys),
+        tuple(
+            pair
+            for pair in predicate.disjunctions
+            if _only_keys(pair[0], keys) and _only_keys(pair[1], keys)
+        ),
+    )
+
+
 def _predicate_mask(rows: pa.Table, predicate: FakePredicate) -> pa.BooleanArray:
     """Evaluate the fake scan expression against the unprojected table."""
     mask = pa.array([True] * rows.num_rows, pa.bool_())
@@ -1109,7 +1133,14 @@ class FakeReader:
         ):
             self._record.refused = True
             raise pa.ArrowInvalid(_BUDGET_REFUSAL)
-        batch = next(self._batches)
+        try:
+            batch = next(self._batches)
+        except StopIteration:
+            if self._refused_after is None:
+                raise
+            # A refused scan never ends cleanly, whatever few rows it holds.
+            self._record.refused = True
+            raise pa.ArrowInvalid(_BUDGET_REFUSAL) from None
         self._record.batches_read += 1
         self._record.rows_read += batch.num_rows
         return batch
@@ -1272,10 +1303,7 @@ class FakeKeyedTable:
         if columns is not None and set(columns) <= set(keys):
             return 0
         if filter is not None:
-            on_keys = FakePredicate(
-                tuple(term for term in filter.terms if term[0] in keys)
-            )
-            touched = touched.filter(_predicate_mask(touched, on_keys))
+            touched = touched.filter(_predicate_mask(touched, _on_keys(filter, keys)))
         wanted = set(_physical_keys(touched, keys))
         count = 0
         for version in self._store.versions(self.resource_id):
@@ -1283,7 +1311,10 @@ class FakeKeyedTable:
                 break
             written = self._store.written(self.resource_id, version)
             if written is not None:
-                count += sum(key in wanted for key in _physical_keys(written, keys))
+                # A key staged twice in one write is one fragment row of it.
+                count += sum(
+                    key in wanted for key in set(_physical_keys(written, keys))
+                )
         return count
 
     def append(self, data: pa.Table) -> FakeKeyedTable:

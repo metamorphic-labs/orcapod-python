@@ -11,6 +11,10 @@ snapshot:
 
 The table is dropped at the end. Output passes through ``redact``.
 
+Only standard output is redacted: standard error names the table each run creates
+and drops (``CREATED``, ``DROPPED``), so a table left by a crash can be dropped by
+hand. The committed outputs are standard output only.
+
 Usage::
 
     uv run --extra spiraldb python docs/dev/scripts/itl-2026/probe_budget_variants.py
@@ -44,10 +48,19 @@ timed_read = base.timed_read
 
 
 def lit(value: int) -> sp.Expression:
+    """Return ``value`` as an int64 scan literal."""
     return sp.literal(value, pa.int64())
 
 
 def pieces(table: Any, label: str, ranges: list[sp.KeyRange], **scan: Any) -> None:
+    """Read each key range as its own scan and print one line for them all.
+
+    Args:
+        table: The SDK's keyed table.
+        label: What the pieces are, for the line printed.
+        ranges: The key ranges, one scan each.
+        **scan: Further arguments of each scan.
+    """
     start = time.perf_counter()
     rows = failures = largest = 0
     first_error = None
@@ -69,6 +82,7 @@ def pieces(table: Any, label: str, ranges: list[sp.KeyRange], **scan: Any) -> No
 
 
 def main() -> None:
+    """Build the table, take the measurements and drop the table."""
     project_id = os.environ.get("PROBE_PROJECT", "")
     if not project_id:
         raise SystemExit(

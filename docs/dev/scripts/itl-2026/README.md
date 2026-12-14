@@ -6,7 +6,9 @@ table has a two-column int64 key `(a, b)`, a small int64 column `gen`, and one w
 column `v` of incompressible random bytes. By default write `w` holds the keys with
 `b % WRITES == w`, so every write spans the whole key range: the writes overlap. With
 `PROBE_LAYOUT=disjoint`, each write holds one contiguous run of `a` values instead.
-Output is redacted: no project, table name, table id or storage path appears.
+Output is redacted: no project, table name, table id or storage path appears. Only standard
+output is redacted; standard error names each table created and dropped, for manual
+cleanup, and is not committed.
 
 | Run | Script | Table |
 |---|---|---|

@@ -2112,15 +2112,30 @@ def _plan_read(
     )
 
 
-def _names_a_key_column(
-    terms: Sequence[_ScanTerm], tuples: Sequence[_ScanTuple], key_columns: Sequence[str]
-) -> bool:
-    """Return whether any condition is on key columns only, so a key-planned read's
-    key scan narrows the rows read (ITL-2026)."""
-    key_set = set(key_columns)
-    return any(term.column in key_set for term in terms) or any(
-        key_set.issuperset(scan_tuple.columns) for scan_tuple in tuples
-    )
+def _require_key_ranges(
+    qualified: str,
+    key_columns: Sequence[str],
+    found: pa.Schema,
+    refusal: BaseException | None,
+) -> None:
+    """Refuse a key-planned read of a table whose key takes no key range (ITL-2026).
+
+    Args:
+        qualified: The table, as errors name it.
+        key_columns: Its key columns in key order.
+        found: The snapshot's schema, as SpiralDB reports it.
+        refusal: The budget refusal the read would go on from, if any.
+
+    Raises:
+        SpiralDBKeyPlannedReadError: If a key column's type takes no key range.
+    """
+    for column in key_columns:
+        kind = found.field(column).type
+        if not _is_key_equality_type(kind):
+            raise SpiralDBKeyPlannedReadError(
+                f"SpiralDB table {qualified!r} cannot be read in key-planned pieces: "
+                f"its key column {column!r} holds {kind}, which takes no key range"
+            ) from refusal
 
 
 class _ServiceFailure(Exception):
@@ -2361,7 +2376,9 @@ class SpiralDBTable:
         (``Scandal:BudgetExceeded``), the table is marked (``key_planned``) and the
         read goes on in key-planned pieces after the last row handed out, at the same
         version (``_read_in_pieces``): no row is repeated or left out. Every later read
-        of a marked table in this process takes the key-planned path at once.
+        of a marked table in this process takes the key-planned path at once, except a
+        read of key columns only, which stays one scan. A table whose key takes no key
+        range is never marked: the refused read raises.
 
         Args:
             where: Equalities, memberships and ranges of columns, all of which must hold
@@ -2419,9 +2436,12 @@ class SpiralDBTable:
             and where is not None
             and not where.is_empty
         )
-        if key_planned_piece_rows(self.table_id) is not None:
-            if bounded and not _names_a_key_column(terms, tuples, key_columns):
-                # Every piece together reads the whole table: no estimate exists.
+        # A read of key columns only stays one scan: key scans stay far below the
+        # budget, and pieces would read the same keys again.
+        key_only = plan.scanned is not None and set(plan.scanned) <= set(key_columns)
+        if key_planned_piece_rows(self.table_id) is not None and not key_only:
+            if bounded:
+                # As for one scan: a keyed table gives no estimate (ITL-2311).
                 assert max_scan_bytes is not None
                 _require_bounded_scan([], max_scan_bytes, key_columns[0], stored_schema)
             yield from self._read_in_pieces(
@@ -2493,6 +2513,14 @@ class SpiralDBTable:
             if not is_budget_refusal(exc):
                 raise
             refusal = exc
+        # A table whose key takes no key range is never marked: its other reads keep
+        # the single scan, and only this refused read fails.
+        _require_key_ranges(
+            connector._qualified(self._table_name),  # pyright: ignore[reportPrivateUsage]  # owns the handle
+            key_columns,
+            stored_schema,
+            refusal,
+        )
         mark_key_planned(self.table_id)
         logger.warning(
             "SpiralDB refused a read of table %s above its request memory budget "
@@ -2562,13 +2590,7 @@ class SpiralDBTable:
         key_columns = self.key_columns
         qualified = self._connector._qualified(self._table_name)  # pyright: ignore[reportPrivateUsage]  # owns the handle
         found = reading.found
-        for column in key_columns:
-            if not _is_key_equality_type(found.field(column).type):
-                raise SpiralDBKeyPlannedReadError(
-                    f"SpiralDB table {qualified!r} cannot be read in key-planned pieces: "
-                    f"its key column {column!r} holds {found.field(column).type}, "
-                    "which takes no key range"
-                ) from refusal
+        _require_key_ranges(qualified, key_columns, found, refusal)
         key_set = set(key_columns)
         key_terms = [term for term in terms if term.column in key_set]
         key_tuples = [t for t in tuples if key_set.issuperset(t.columns)]
@@ -2706,7 +2728,11 @@ class SpiralDBTable:
         qualified = self._connector._qualified(self._table_name)  # pyright: ignore[reportPrivateUsage]  # owns the handle
         failures = 0
         while True:
-            batches: list[pa.RecordBatch] = []
+            # Each attempt starts empty; a batch is prepared as it arrives, outside the
+            # handling of SDK failures, and the scan stops at the limit.
+            kept: list[pa.RecordBatch] = []
+            count = 0
+            failure: Exception | None = None
             try:
                 with self._connector._service_call(
                     "read the keys of", self._table_name
@@ -2722,36 +2748,46 @@ class SpiralDBTable:
                             else {}
                         ),
                     ).to_reader()
-                    try:
-                        batches.extend(reader)
-                    finally:
-                        reader.close()
             except Exception as exc:
-                if is_budget_refusal(exc):
-                    raise SpiralDBKeyPlannedReadError(
-                        f"SpiralDB table {qualified!r}: even the scan of its key columns "
-                        "needs more than SpiralDB's request memory budget"
-                    ) from exc
-                failures += 1
-                if failures > _PIECE_RETRIES:
-                    raise SpiralDBKeyPlannedReadError(
-                        f"SpiralDB table {qualified!r}: could not read its key columns "
-                        f"after {failures} attempts"
-                    ) from exc
-                time.sleep(_PIECE_RETRY_DELAY_S * failures)
-                continue
-            break
-        prepared = [
-            plan.reading.prepare(
-                batch,
-                memberships=plan.local_memberships,
-                equalities=plan.local,
-                tuples=plan.checks,
-            )
-            for batch in batches
-        ]
-        keys = pa.Table.from_batches(prepared, schema=plan.reading.schema)
-        return keys if limit is None else keys.slice(0, limit)
+                failure = exc
+            else:
+                try:
+                    while limit is None or count < limit:
+                        try:
+                            with self._connector._service_call(
+                                "read the keys of", self._table_name
+                            ):  # pyright: ignore[reportPrivateUsage]  # owns the handle
+                                batch = next(reader, None)
+                        except Exception as exc:
+                            failure = exc
+                            break
+                        if batch is None:
+                            break
+                        batch = plan.reading.prepare(
+                            batch,
+                            memberships=plan.local_memberships,
+                            equalities=plan.local,
+                            tuples=plan.checks,
+                            limit=None if limit is None else limit - count,
+                        )
+                        kept.append(batch)
+                        count += batch.num_rows
+                finally:
+                    reader.close()
+            if failure is None:
+                return pa.Table.from_batches(kept, schema=plan.reading.schema)
+            if is_budget_refusal(failure):
+                raise SpiralDBKeyPlannedReadError(
+                    f"SpiralDB table {qualified!r}: even the scan of its key columns "
+                    "needs more than SpiralDB's request memory budget"
+                ) from failure
+            failures += 1
+            if failures > _PIECE_RETRIES:
+                raise SpiralDBKeyPlannedReadError(
+                    f"SpiralDB table {qualified!r}: could not read its key columns "
+                    f"after {failures} attempts"
+                ) from failure
+            time.sleep(_PIECE_RETRY_DELAY_S * failures)
 
     def _piece_batches(
         self,

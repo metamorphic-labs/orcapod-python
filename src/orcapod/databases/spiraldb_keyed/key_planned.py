@@ -8,7 +8,7 @@ so does a read of a few keys' full rows.
 
 ``SpiralDBTable.scan_batches`` reads a table with one scan first. When SpiralDB refuses
 it for its budget, the table is marked here, and that read and every later read of the
-table in this process take the key-planned path: one scan of the key columns that match
+table in this process (but a read of key columns only) take the key-planned path: one scan of the key columns that match
 the restriction's key-column conditions, then the full rows read piece by piece, each
 piece a key range of matching keys, in key order. A refused piece is halved. The mark
 holds the piece size last known to read, so a later read starts at it.

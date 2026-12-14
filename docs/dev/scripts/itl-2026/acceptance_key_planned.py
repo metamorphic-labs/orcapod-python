@@ -19,6 +19,10 @@ Then, all at the table's latest version:
 Every line printed passes through ``redact`` (no project, dataset, table name or id).
 The table is dropped at the end, also after a failure, and the drop is checked.
 
+Only standard output is redacted: standard error names the table each run creates
+and drops (``CREATED``, ``DROPPED``), so a table left by a crash can be dropped by
+hand. The committed outputs are standard output only.
+
 Usage (from the repository root, with a workload sign-in in the environment and the
 test project's id in ``PROBE_PROJECT``)::
 
@@ -66,9 +70,12 @@ SELECTIVE_PROBE = PROBES_PER_HASH + 3  # under the second hash only
 LAYOUT = os.environ.get("PROBE_LAYOUT", "probe")
 
 _SECRETS: list[str] = []
+# Every check that failed; the script exits with status 1 after cleanup when any did.
+_FAILURES: list[str] = []
 
 
 def redact(text: str) -> str:
+    """Return ``text`` with every identifier of the table replaced by ``<redacted>``."""
     for secret in _SECRETS:
         if secret:
             text = text.replace(secret, "<redacted>")
@@ -76,24 +83,30 @@ def redact(text: str) -> str:
 
 
 def say(*parts: object) -> None:
+    """Print ``parts``, joined by spaces, redacted, to standard output."""
     print(redact(" ".join(str(p) for p in parts)), flush=True)
 
 
 class _Say(logging.Handler):
+    """Prints Orcapod's log records through ``say``."""
+
     def emit(self, record: logging.LogRecord) -> None:
         say(f"  log {record.levelname}: {record.getMessage()}")
 
 
 def rss_mib() -> float:
+    """Return this process's peak resident memory in MiB."""
     peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
     return peak / (1024 * 1024) if sys.platform == "darwin" else peak / 1024
 
 
 def hash_of(index: int) -> str:
+    """Return the hash-like ``version`` value number ``index``."""
     return f"{index:02d}" + "ab" * 15  # a 32-character hash-like text
 
 
 def rows_for(write: int) -> pa.Table:
+    """Return the rows the write ``write`` holds (``LAYOUT``)."""
     versions, probes, units = [], [], []
     for h in range(HASHES):
         for p in range(PROBES_PER_HASH):
@@ -143,7 +156,25 @@ class _Instruments:
         self.largest = 0
 
 
-def timed(label: str, run: Callable[[], pa.Table], instruments: _Instruments) -> Any:
+def timed(
+    label: str,
+    run: Callable[[], pa.Table],
+    instruments: _Instruments,
+    *,
+    expect_error: bool = False,
+) -> Any:
+    """Run one read, timing it, and print one line about it.
+
+    Args:
+        label: What the read is, for the line printed.
+        run: The read; returns the rows read.
+        instruments: Counts the pieces and the largest batch.
+        expect_error: Whether the read is expected to fail; a read that fails
+            otherwise is recorded in ``_FAILURES``.
+
+    Returns:
+        The rows read, or ``None`` when the read failed.
+    """
     instruments.reset()
     start = time.perf_counter()
     error = None
@@ -159,10 +190,14 @@ def timed(label: str, run: Callable[[], pa.Table], instruments: _Instruments) ->
         f"largest_batch={instruments.largest:,} peak_rss_mib={rss_mib():.0f}"
         + (f" ERROR={error}" if error else "")
     )
+    if error is not None and not expect_error:
+        _FAILURES.append(f"{label}: {error}")
     return table
 
 
 def check_rows(table: pa.Table | None, expected: int) -> None:
+    """Print and check the rows of a read: their count, distinct keys, key order and
+    the write of each value; a failed check is recorded in ``_FAILURES``."""
     if table is None:
         return
     keys = list(
@@ -182,14 +217,20 @@ def check_rows(table: pa.Table | None, expected: int) -> None:
         f"  rows={len(keys)} expected={expected} distinct_keys={len(set(keys))} "
         f"key_order={keys == sorted(keys)} gen_matches_write={gens_match}"
     )
+    if not (
+        len(keys) == expected == len(set(keys)) and keys == sorted(keys) and gens_match
+    ):
+        _FAILURES.append(f"rows of a read: {len(keys)} of {expected}, or out of order")
 
 
 def raw_read(table: Any, columns: list[str] | None) -> pa.Table:
+    """Read ``columns`` of the SDK's keyed table with one scan, as Orcapod did before."""
     batches = list(table.scan(columns, batch_rows=8_192).to_reader())
     return pa.Table.from_batches(batches)
 
 
 def main() -> None:
+    """Build the table, take the measurements and drop the table."""
     project_id = os.environ.get("PROBE_PROJECT", "")
     if not project_id:
         raise SystemExit(
@@ -234,6 +275,7 @@ def main() -> None:
             "2. one scan of every column (SDK; the read before ITL-2026)",
             lambda: raw_read(table, None),
             instruments,
+            expect_error=True,
         )
 
         def source(**kwargs: Any) -> SpiralDBTableSource:
@@ -297,3 +339,6 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+    if _FAILURES:
+        say("FAILED CHECKS: " + "; ".join(_FAILURES))
+        sys.exit(1)

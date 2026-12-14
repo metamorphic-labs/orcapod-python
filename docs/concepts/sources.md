@@ -1136,11 +1136,14 @@ print(Condition.of(day=day, started=started, recorded=recorded))
   naming the table and the key or the piece: a read never ends incomplete as if it
   were complete. After a refusal the table is marked in memory, by its SpiralDB table
   id, with the piece size that read: every later read of that table in the same
-  process, by any source object, takes the key-planned path at once. The mark is in no
+  process, by any source object, takes the key-planned path at once, except a read of
+  key columns only, which stays one scan. A table whose key column takes no key range
+  (a float, for example) is never marked: the refused read raises
+  `SpiralDBKeyPlannedReadError` and later reads stay one scan. The mark is in no
   hash, identity, configuration or saved job, and a new process starts with none. The
   rows, their hashes and record IDs are those of one scan.
-  A key-planned read of a restriction on data columns only reads the whole table, piece
-  by piece, and warns as above when it has a `max_scan_bytes`. The layout that reads
+  A key-planned read warns as above, with a `max_scan_bytes`, whenever one scan would:
+  when the restriction leaves the leading key column free. The layout that reads
   fastest puts the selective key columns first in the key: a restriction on them is a
   key range from the start. Writing a table in fewer writes over disjoint keys (each at
   most 512 MiB, SpiralDB's limit for one write) lets SpiralDB read it in one scan.
