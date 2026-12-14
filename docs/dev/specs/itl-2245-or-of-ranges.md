@@ -244,9 +244,53 @@ then stay in the exact check only. Planning work is charged to `_PlanningWork` b
 windows, so a huge set stops narrowing rather than planning for a long time. Rows never change:
 whatever the plan reads, the exact check keeps only the rows inside a window.
 
-Why a cap rather than a measured per-range cost: today nothing measures what a key range costs
-SpiralDB, and ITL-2242 sends up to 4,096 point ranges without trouble. A cost model would need
-that number. Open question Q2 asks for one live measurement before the cap is fixed.
+Why a cap rather than a per-range cost model: the live measurement (section 4.2.1) found no
+per-range cost that rises above the run-to-run noise, up to 4,096 ranges. A cost model would have
+nothing to weigh. The cap only bounds the size of one request and the planning work.
+
+#### 4.2.1 Live measurement (2026-12-14)
+
+Script: `docs/dev/scripts/itl-2245/probe_key_range_count.py`. Raw output:
+`docs/dev/scripts/itl-2245/probe_key_range_count-output.txt`. Setup:
+
+- one throwaway keyed table in the test project, created and dropped by the run;
+- spiral-sdk through the checkout's lock;
+- key `(session string, t int64)`, 2 sessions of 500,000 rows each, data `value int64` and
+  64 random bytes, written in 10 disjoint appends;
+- N windows of 50 rows each, half-open, spread evenly over one session;
+- every column read; 3 repeats per read, median wall seconds shown, min and max in brackets.
+
+The three reads:
+
+- **ranges**: N key ranges, one per window, with no filter.
+- **cover**: one key range from the first window's low to the last window's high, then the exact
+  check on the client, included in the time.
+- **cover_filter**: the whole session's key range, with the two covering bounds in the filter,
+  then the exact check. This is the fallback of 4.1.
+
+| N | rows in windows | ranges | cover | cover_filter | rows transferred: ranges / cover |
+|---:|---:|---|---|---|---|
+| 10 | 500 | 36.8 s (8.5–57.0) | 29.8 s (26.9–30.5) | 16.2 s (14.0–16.7) | 500 / 450,050 |
+| 100 | 5,000 | 12.0 s (11.9–15.1) | 15.3 s (14.6–15.6) | 14.0 s (13.5–18.7) | 5,000 / 495,050 |
+| 1,000 | 50,000 | 15.3 s (14.2–15.4) | 15.0 s (14.2–17.7) | 23.5 s (15.7–31.2) | 50,000 / 499,550 |
+| 4,000 | 200,000 | 18.1 s (13.7–23.9) | 16.0 s (14.0–18.5) | 17.2 s (16.1–18.5) | 200,000 / 499,925 |
+
+What it shows:
+
+- Every read of this table sits on a floor of about 12 to 15 s, whatever it returns. One read of
+  the whole session (500,000 rows), the first read after the writes, took 70.5 s. The noise
+  between repeats (8.5 s to 57.0 s for one read) is larger than any difference between the
+  plans.
+- N key ranges cost no more than one covering range, within that noise, up to N = 4,000:
+  - at N = 4,000, the fastest repeats are 13.7 s for `ranges` and 14.0 s for `cover`;
+  - at N = 100, the medians are 12.0 s and 15.3 s.
+- N key ranges always transfer only the windows' rows: 1 % to 40 % of what one covering range
+  transfers here. With 64-byte rows transfer is a small part of the time. With wide rows, as in
+  ITL-2026's tables, the transfer saved should dominate.
+- So the cost rule stays the simple one: every window is its own range, up to the cap.
+  `_MAX_KEY_RANGES = 4_096` is the largest N measured, and it is the bound ITL-2242 already uses
+  for point ranges. No live evidence supports a higher cap. Raising it later needs another
+  measurement at a larger N.
 
 ### 4.3 The scan filter
 
@@ -374,11 +418,9 @@ tests in `tests/test_types/`.
 
 - **Q1. Spelling and `closed`.** I recommend B, `col(c).in_ranges(rows, by=..., closed=...)`,
   with `closed` required. Alternative: default `"both"`, consistent with `between`.
-- **Q2. The cap on key ranges sent.** I recommend `_MAX_KEY_RANGES = 4_096` (as
-  `_MAX_KEY_POINTS`), with the smallest-gap join past it. I would like one live measurement
-  first, on a throwaway synthetic table: one read of N windows as N key ranges, against one
-  covering range plus the local check, for N in {10, 100, 1,000, 4,000}, in absolute seconds and
-  rows transferred. It needs the coordinator's go-ahead.
+- **Q2. The cap on key ranges sent.** Measured (4.2.1): no per-range cost is visible above the
+  noise up to 4,000 ranges, while the transfer falls to the windows' rows. I recommend
+  `_MAX_KEY_RANGES = 4_096` (as `_MAX_KEY_POINTS`), with the smallest-gap join past it.
 - **Q3. Contradictions.** I recommend keeping them: zero rows, no refusal, consistent with
   `combined` and with ranges today. The alternative is to refuse an `in_ranges` whose windows are
   all clipped away by other ranges on `c`.
