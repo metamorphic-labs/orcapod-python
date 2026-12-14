@@ -238,11 +238,16 @@ The cost of joining two consecutive windows of one point is the key span added, 
 gap between them, measured in physical key units (microseconds or days or integers). Within each
 point, the planner repeatedly joins the pair with the smallest gap until the plan fits the cap. A
 greedy pass over the sorted gaps does this in O(n log n). Windows of two different points are
-never joined. If the points alone reach the cap, each point keeps one range covering its windows,
-which is exactly ITL-2242's rule of one range per distinct prefix whatever its size. The windows
-then stay in the exact check only. Planning work is charged to `_PlanningWork` by the number of
-windows, so a huge set stops narrowing rather than planning for a long time. Rows never change:
-whatever the plan reads, the exact check keeps only the rows inside a window.
+never joined. If the points alone reach the cap, each point keeps one range covering its windows.
+The windows then stay in the exact check only. This is the one exception to the cap: the number
+of ranges sent is the number of points, and it may exceed `_MAX_KEY_RANGES` (5,000 points send
+5,000 ranges). It is exactly ITL-2242's rule of one range per distinct prefix, whatever its size,
+and the windows add no range of their own to it. Planning work is charged to `_PlanningWork` by
+the number of windows, so a huge set stops narrowing rather than planning for a long time. When
+that limit is reached, the planner never falls back to no key range when one is possible. Each
+point keeps one range covering its windows. With `by=()` on the leading key column, the one
+covering range from the least `low` to the greatest `high` is sent. Rows never change: whatever
+the plan reads, the exact check keeps only the rows inside a window.
 
 Why a cap rather than a per-range cost model: the live measurement (section 4.2.1) found no
 per-range cost that rises above the run-to-run noise, up to 4,096 ranges. A cost model would have
@@ -317,10 +322,14 @@ batch's values, the same steps in pyarrow), on the values `Filter` compares.
 
 ### 4.5 `max_scan_bytes` (ITL-2259)
 
-The guard is unchanged: it applies only when no condition names the leading key column, so no key
-range is planned. `leading_free` must now count the node's columns, the ranged column and the
-`by` columns. An `in_ranges` on the leading key column, or `by` on it, plans key ranges, so the
-guard does not apply. An `in_ranges` whose columns are all outside the key's leading column leaves
+The guard's rule is unchanged: it applies only when no condition names the leading key column, so
+no key range is planned. `leading_free` must now count the node's columns, the ranged column and
+the `by` columns, and an `in_ranges` node counts only when the plan actually carries a key range
+on that column. An `in_ranges` on the leading key column, or `by` on it, plans key ranges by
+4.1 and 4.2, including after the planning-work limit (one covering range per point, or the one
+covering range for `by=()`), so the guard does not apply. If an implementation ever ends with no
+key range for such a node, the read counts as leading-free and the guard applies. The decision
+rests on what is planned, never only on which columns are named. An `in_ranges` whose columns are all outside the key's leading column leaves
 it free: the read is checked against SpiralDB's estimate as today, and the error names the same
 remedy.
 
@@ -336,8 +345,10 @@ share. The node plugs into `_plan_read`, so both paths plan it identically:
      `c` and the `by` columns are key columns, the key scan applies the exact check too, so it
      yields only matching keys.
    - Pieces are split at one leading-key value and the piece size, as #780 does, and also where
-     the keys cross from one planned key range into the next. A piece therefore never spans the
-     gap between two windows: its range `[first key, last key]` reads no row between windows.
+     the keys cross from one window into the next. Windows here are the node's merged windows,
+     not the planned key ranges, which the cap may have joined across a gap (4.2). A piece
+     therefore never spans the gap between two windows: its range `[first key, last key]` reads
+     no row between windows, even where the single scan's plan joined them.
    - Each piece applies the whole `where`, including the exact check.
 3. **When `c` is not a key column**: the key scan returns every key of the prefix ranges, and the
    pieces read them. The exact check on each piece keeps the result exact. That case moves what
@@ -345,7 +356,7 @@ share. The node plugs into `_plan_read`, so both paths plan it identically:
 
 Whichever of #780 and this work merges second adapts to the other. If this lands first, the key
 scan and the piece split change in #780's branch. If #780 lands first, this work adds the
-range-crossing split. The design is the same either way.
+window-crossing split. The design is the same either way.
 
 ## 5. Refusals
 
@@ -393,9 +404,11 @@ tests in `tests/test_types/`.
 - **Plans (calls recorded by the fake):**
   - one key range per (prefix, window); clipped and dropped windows;
   - the cap: a set past `_MAX_KEY_RANGES` joins the smallest gaps first and never joins two
-    prefixes, and points at the cap give one range per point;
+    prefixes; points at the cap give one range per point, and more points than the cap send
+    one range per point, more ranges than `_MAX_KEY_RANGES`, with rows unchanged;
   - the fallback: covering bounds in the filter;
-  - `_PlanningWork` reached: ranges bare, rows unchanged.
+  - `_PlanningWork` reached: one covering range per point (or the one covering range for
+    `by=()` on the leading key column), the `max_scan_bytes` guard not applied, rows unchanged;
 - **Exactness on a large synthetic keyed table:** about 200k rows over 20 sessions, 500 windows
   per session, random gaps, some touching. The restricted read must equal an independent pyarrow
   evaluation of the windows, for each key layout and with the cap forced low (rows unchanged by
@@ -407,7 +420,8 @@ tests in `tests/test_types/`.
 - **`max_scan_bytes`:** an `in_ranges` on the leading key column is never checked, and one that
   leaves the leading key column free is.
 - **PR #780** (whichever lands second): a marked table reads the same rows; no piece's key range
-  spans the gap between two windows; the key scan applies the exact check when the columns are
+  spans the gap between two windows, also where the cap joined them in the single scan's plan
+  (the cap forced low); the key scan applies the exact check when the columns are
   key columns.
 - **`PollingSource.where`** with `in_ranges`: exact, every polled key still recorded.
 - **`Filter`** refuses the node, naming the alternative.
