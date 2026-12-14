@@ -1,0 +1,400 @@
+# ITL-2245: an OR of ranges on one column in SpiralDB `where()`
+
+Status: design only, awaiting the developer's review (no implementation yet). Read on
+`main` at b740f9e. It builds on ITL-998 (ranges in `where()`), ITL-1775 (key ranges from
+where clauses), ITL-2242 (key-tuple membership, `cols(...).is_in`), ITL-2254
+(`PollingSource.where`) and ITL-2259 (the `max_scan_bytes` guard). It also has to fit the open
+PR #780 (ITL-2026, key-planned reads after a budget refusal).
+
+## 0. The problem
+
+`SpiralDBTableSource.where()` takes equalities, memberships, ranges, and tuple memberships. All
+of them must hold, and the restriction allows one range per column (`check_restriction` refuses
+`|`). Some readers need many short windows on a time key, each for its own key prefix: for
+example, several hundred stimulus windows for each recording. Today they read one window that
+covers all of them, then filter. That moves every row between the windows, and on a table whose
+time key comes before the other tuple columns (ITL-2252) the server scans each prefix's whole key
+range.
+
+The example used throughout is a generic keyed table:
+
+```
+key: (session: str, t: timestamp[us, UTC], unit: int64)    data: value, ...
+```
+
+There are a few dozen sessions, millions of rows per session, and windows of a few seconds each,
+with hundreds of windows per session.
+
+## 1. User interface
+
+### 1.1 Candidates
+
+**A. The existing `|` on conditions.** No new API:
+
+```python
+w = (col("t") >= a1) & (col("t") < b1) | (col("t") >= a2) & (col("t") < b2)
+src.where(w)
+# per session
+w = ((col("session") == "s1") & (col("t") >= a1) & (col("t") < b1)) | (...)  # one clause per window
+```
+
+- For: no new builder, and `Filter` already accepts the same tree.
+- Against: the restriction has to recognise one shape (an OR of ANDs, each holding at most one
+  equality per `by` column and two bounds on one column) inside a general tree, and refuse every
+  other shape with a message about shapes. A thousand windows make a deep Python expression, with
+  every window spelled as two or three terms in `text()` and in the saved config. Two spellings of
+  one set of windows (split differently) are two conditions. Equality of a restriction is
+  syntactic, not by the rows it selects.
+
+**B. A new builder for one column: `col(c).in_ranges(ranges, *, by=(), closed=...)`.**
+
+```python
+src.where(col("t").in_ranges([(a1, b1), (a2, b2)], closed="left"))
+# per session: each row is (session, low, high)
+src.where(col("t").in_ranges({("s1", a1, b1), ("s1", a2, b2), ("s2", a3, b3)},
+                             by="session", closed="left"))
+# per (session, probe), several by columns: rows are (session, probe, low, high)
+src.where(col("t").in_ranges(rows, by=("session", "probe"), closed="left"))
+# combined with a tuple membership (ITL-2242)
+src.where(cols("session", "unit").is_in(pairs),
+          col("t").in_ranges(windows, by="session", closed="left"))
+```
+
+- For: one node and one place to check, plan, and filter exactly. It matches `cols(...).is_in`:
+  a set of rows, with the leading values naming the prefix. The rows map onto a data frame of
+  windows (`session, start, stop`). The node can hold its windows in a canonical form, so equality
+  follows the rows the condition selects (section 2.4). `text()` and the config hold each window
+  once.
+- Against: one more builder and one more node class. `Filter` must refuse it, or learn it later.
+
+**C. A new builder on `cols`: `cols("session", "t").in_ranges(rows)`, where the last column named
+is the ranged one.**
+
+- For: it reads like `cols(...).is_in`.
+- Against: under `cols` the column order does not count (ITL-2242 sorts the columns by name). Here
+  the last column would be special, so the order would count for one builder and not for the
+  other. That is an exception to "order never counts" that we would have to document.
+
+### 1.2 Recommendation: B
+
+B keeps `Condition` as the one restriction class: a new node, `RangeMembership`, joins
+`TupleMembership` in the same tree. The ranged column is the one `col()` names, so no column order
+carries any meaning. The `by` columns are a set: they are held sorted by name, and each row's
+leading values are permuted to match, exactly as `cols(...).is_in` does. `in_ranges` is spelled
+like `is_in`, and its argument is a set of rows.
+
+- `closed` is required: `"left"` (`low <= v < high`), `"both"`, `"right"` or `"none"`. These are
+  polars' `is_between` names. One value applies to every window of the node. It is required, with
+  no default, because the two natural defaults disagree. `between` and polars default to `"both"`,
+  while our docs recommend half-open windows. A silent default would drop or add every row that
+  falls exactly on a bound, which is common for integer keys. This follows the governing rule of
+  being explicit and predictable even when that is more tedious (CLAUDE.md, Arrow types). The docs
+  show `closed="left"`.
+- `by` takes a column name or a tuple of names. With `by=()` each row is `(low, high)`. With
+  `by=("session", "probe")` each row is `(session, probe, low, high)`, in the order the `by`
+  columns were named.
+- `PollingSource.where` takes the node too, because it shares `check_restriction`
+  (`where_condition`). It filters exactly, in Orcapod, through `filter_mask`, as it does
+  `TupleMembership`.
+- `Filter` refuses it in this version, as it refuses `TupleMembership`: `check_filter_condition`
+  names the node and points to `|` of `between`. Accepting it in `Filter` would put a new form
+  into an operator's identity. That is deferred (open question Q5).
+- `|` stays refused in a restriction. The refusal message names `in_ranges` as the way to read
+  several windows.
+
+## 2. Semantics
+
+### 2.1 What a row must satisfy
+
+A row satisfies `col(c).in_ranges(rows, by=B, closed=k)` when both of these hold:
+
+1. its values of the `by` columns equal the leading values of at least one row of `rows`; and
+2. its value of `c` lies in that row's window under `k`.
+
+With `by=()`, only condition 2 applies, to any row. This is a membership: a row whose prefix is
+listed by no window is excluded, just as `cols(...).is_in` excludes a tuple it does not list. A
+null in `c` or in any `by` column satisfies nothing (as for every restriction).
+
+### 2.2 Checked at construction (no table needed)
+
+- `rows` is a nonempty collection of tuples or lists. Each row has `len(by) + 2` values.
+- The `by` values follow `col(c).is_in`'s rules: exactly of a supported type, never `None`, and
+  one type per column (or a mix of `int` and `float`).
+- The bounds `low` and `high` are of one type across every row: `int`, `datetime` or `date`
+  (floats are refused at the table check, section 5). A NaN bound is refused. Aware datetimes are
+  compared as instants (`_checked_value`, as `between` does).
+- `low > high` is refused. `low == high` is a point under `"both"`. Under `"left"`, `"right"` or
+  `"none"` it is an empty window, and it is refused (`ValueError`: "matches no row"), as
+  `between(hi, lo)` is.
+- `by` names distinct columns that are not `c`.
+- `closed` is one of the four names.
+
+### 2.3 Overlapping and touching windows: merged at construction
+
+Within one prefix, the node holds its windows as the union of the given windows: sorted by
+`low`, with every overlapping pair merged. A touching pair is merged when the union has no gap,
+which holds when `closed` is `"left"` (`[a, b) ∪ [b, c) = [a, c)`), `"right"`, or `"both"`
+(`[a, b] ∪ [b, c] = [a, c]`). Under `"none"`, `(a, b) ∪ (b, c)` leaves out `b`, so that pair is
+not merged. Discrete adjacency is never used (`[1, 3] ∪ [4, 5]` is not merged for integers). That
+keeps the rule the same for every ordered type, and it only makes equality more conservative.
+Merging is exact: the merged node selects exactly the rows the given windows select. It makes the
+held form canonical, so:
+
+- equality (`same_node`) compares path, `by` paths, `closed` and the canonical windows. Two
+  spellings of the same union are one condition, whatever the order of the rows and however the
+  windows were split. A node under another `closed` is another node, even if it selects the same
+  integers.
+- `text()` shows the merged windows.
+
+### 2.4 Interaction with other requirements
+
+Every requirement must hold (the top level stays "all of"):
+
+- An equality or membership on a `by` column intersects: windows whose prefix it excludes select
+  nothing. The planner uses that (section 4).
+- A plain range on `c` (`col("t") >= x`) intersects every window.
+- Two `in_ranges` nodes on one column both hold (an intersection). They are kept as two nodes.
+  `combined` deduplicates only equal nodes, as today.
+- A tuple membership (ITL-2242) intersects as well. Its columns may overlap the `by` columns.
+- A contradiction is kept, never refused. It reads zero rows. This matches `combined` and the
+  existing rule that ranges of one column add up and may select no row. The one existing refusal
+  stays as it is: a column required to equal two values. (This is open question Q3 if the
+  developer wants a refusal here.)
+
+### 2.5 Chaining, text, config, saved jobs
+
+- `where()` chains as today. `src.where(a).where(b)` is `a & b`, combined through
+  `Condition.combined`, and `check_restriction` runs on each part and on the result.
+- `text()`: `t in ranges [a, b), [c, d)` and `t in ranges by session: 's1': [a, b), [c, d);
+  's2': [e, f)`, with brackets showing `closed`. Past `_TEXT_TUPLES` (20) windows, the text is
+  summarised as for a tuple membership: the first `_TEXT_EXAMPLES` (3) in canonical order, then
+  `... (N ranges over M prefixes)`. `canonical_text()` sorts as `canonical_form` does.
+- `canonical_form()`: `("in_ranges", <path>, (<by path>, ...), closed, ((<by values>...,
+  <low>, <high>), ...))`, with the windows in their canonical (merged, sorted) order and values in
+  the existing tagged value forms. It is used for equality and display only. `Filter` refuses the
+  node, so the form enters no identity.
+- `to_config()`: in the tree form under `":condition"`,
+  `{"column": c, "fields": [], "op": "in_ranges", "by": [{"column": ..., "fields": []}, ...],
+  "closed": "left", "ranges": [[<by values>..., low, high], ...]}`. Values use the existing
+  tagged encodings (`{"datetime": iso}`, `{"date": iso}`), and the rows are in canonical order.
+  `from_config` rebuilds it through `col(c).in_ranges(...)`, so a saved condition meets every
+  check a built one does. A source's saved config (`where`) and `RunSummary.conditions` carry it
+  with no change of their own. Compact saved forms for very large sets are ITL-2243's question,
+  not this one's. One window costs about 100 bytes saved.
+- `repr` goes through `Condition.from_config(...)`, as for every non-equality condition.
+
+## 3. Identity
+
+A restriction changes nothing but which rows flow (CLAUDE.md, "A restriction is not an
+operator"). That holds unchanged: `content_hash`, `pipeline_hash`, `source_id`, the schema, the
+system-tag column names and every row's record id equal the unrestricted source's. The condition
+is in no hash (`_restriction_identity`). The rules that already apply to any restriction apply to
+this one: one restriction per source identity in a pipeline, the refusal of `CachedSource` and of
+caching operator nodes over a restricted source, and `RunSummary` per slot.
+
+Tests prove it the way the ITL-998 and ITL-2242 tests do. Against one fake table, build the
+unrestricted source and the source restricted by `in_ranges` (with and without `by`, together with
+a tuple membership). Assert that the two have equal `content_hash()`, `pipeline_hash()`,
+`source_id`, `output_schema()` and system-tag column names. Assert that every restricted row
+(record id, system tags, source-info tokens and values included) equals the row of the same record
+id in the unrestricted read. Assert that the restricted rows are exactly the unrestricted rows
+that an independent pyarrow evaluation of the windows keeps.
+
+## 4. Pushdown and planning
+
+The node is planned with the other conditions in the scan planner (`connector.py`). It becomes a
+third input beside `_scan_terms` and `_scan_tuples`: a `_ScanRanges` holding the validated rows,
+their SDK literals and their physical key values (`_physical_key_value`, counts for timestamps).
+
+### 4.1 The key ranges
+
+Write `c` for the ranged column. The prefix is decided as today, from the equalities,
+memberships and tuple memberships (ITL-1775, ITL-2242). An `in_ranges` node adds its `by` columns
+to the prefix: its distinct prefixes act as a tuple membership on the `by` columns.
+
+- **`c` is the key column right after the prefix**, and every `by` column lies in the prefix.
+  This is the case the issue is about: key `(session, t, ...)` with `by="session"`, or
+  `(session, unit, t)` with a tuple on `(session, unit)`. Each prefix point gets one key range per
+  window of its `by` values: `KeyRange((*point, low), (*point, high))`, with inclusivity from
+  `closed`. Within a point, the windows are already merged (section 2.3). Each is first clipped by
+  the point's other bounds on `c` (plain ranges, the tightest of each side as `_tightest` does
+  now). A window that clips to nothing is dropped, and a point with no window left gets no range.
+- **`by=()` and `c` is the leading key column**: one key range per window. This also covers a key
+  of `(t, ...)`.
+- **Anything else**: `c` comes later than the key column after the prefix, a `by` column is not
+  in the prefix, or `c` is not a key column. Planning then falls back to what it does today for
+  the other conditions. The prefix point ranges come from the equalities, memberships and tuples
+  (the `by` prefixes, when they make up a key prefix). The windows are not in the key ranges. Two
+  scan-filter comparisons give the covering bounds of `c`, the least `low` and the greatest
+  `high`, when the shared budget allows it (as `fallback_bounds` does for memberships). The exact
+  check follows the read.
+
+### 4.2 The cost rule and the cap
+
+Windows are merged before planning, so the ranges sent are disjoint. The plan sends every window
+as its own range up to a cap, `_MAX_KEY_RANGES = 4_096` (the value of `_MAX_KEY_POINTS`, which
+bounds the point ranges of ITL-2242). Past the cap, the cost rule chooses which windows to join.
+The cost of joining two consecutive windows of one point is the key span added, that is, the
+gap between them, measured in physical key units (microseconds or days or integers). Within each
+point, the planner repeatedly joins the pair with the smallest gap until the plan fits the cap. A
+greedy pass over the sorted gaps does this in O(n log n). Windows of two different points are
+never joined. If the points alone reach the cap, each point keeps one range covering its windows,
+which is exactly ITL-2242's rule of one range per distinct prefix whatever its size. The windows
+then stay in the exact check only. Planning work is charged to `_PlanningWork` by the number of
+windows, so a huge set stops narrowing rather than planning for a long time. Rows never change:
+whatever the plan reads, the exact check keeps only the rows inside a window.
+
+Why a cap rather than a measured per-range cost: today nothing measures what a key range costs
+SpiralDB, and ITL-2242 sends up to 4,096 point ranges without trouble. A cost model would need
+that number. Open question Q2 asks for one live measurement before the cap is fixed.
+
+### 4.3 The scan filter
+
+The windows are not pushed into the scan filter as an OR. Their key ranges already narrow the
+read, and an OR of windows costs two comparisons each out of the shared budget of 512
+(`_MAX_SCAN_COMPARISONS`). The one exception is the fallback in 4.1, which sends the two covering
+bounds. Pushing an OR within the budget when no key range carries the windows is left to
+measurement, beside ITL-2252 (Q4).
+
+### 4.4 The exact check after the read
+
+A new `_RangeCheck`, the counterpart of `_TupleCheck`, runs on every batch that might hold a row
+outside the windows (always, to keep the rule simple). It works in physical key values, so a
+timestamp is compared as its stored count, never as a Python value. Per batch:
+
+1. code the `by` values to a prefix index, as `_TupleCheck` codes a tuple;
+2. look up the prefix's sorted window bounds;
+3. find each row's window with `searchsorted` over the prefix's lows;
+4. test the row's value against that window's `closed` bounds.
+
+A null fails. This runs before `limit`, as every local check does (`has_local` makes the scan send
+no limit). `PollingSource` gets the same semantics through `filter_mask` (a mask over the
+batch's values, the same steps in pyarrow), on the values `Filter` compares.
+
+### 4.5 `max_scan_bytes` (ITL-2259)
+
+The guard is unchanged: it applies only when no condition names the leading key column, so no key
+range is planned. `leading_free` must now count the node's columns, the ranged column and the
+`by` columns. An `in_ranges` on the leading key column, or `by` on it, plans key ranges, so the
+guard does not apply. An `in_ranges` whose columns are all outside the key's leading column leaves
+it free: the read is checked against SpiralDB's estimate as today, and the error names the same
+remedy.
+
+### 4.6 The key-planned path (PR #780, open)
+
+PR #780 moves planning into `_plan_read`, which the single scan, the key scan and the pieces
+share. The node plugs into `_plan_read`, so both paths plan it identically:
+
+1. **Single scan** (a table that reads fine): the key ranges of 4.1, the filter of 4.3, and the
+   exact check of 4.4.
+2. **Key-planned read** (a marked table):
+   - The key scan reads the key columns under the same key ranges, which carry the windows. When
+     `c` and the `by` columns are key columns, the key scan applies the exact check too, so it
+     yields only matching keys.
+   - Pieces are split at one leading-key value and the piece size, as #780 does, and also where
+     the keys cross from one planned key range into the next. A piece therefore never spans the
+     gap between two windows: its range `[first key, last key]` reads no row between windows.
+   - Each piece applies the whole `where`, including the exact check.
+3. **When `c` is not a key column**: the key scan returns every key of the prefix ranges, and the
+   pieces read them. The exact check on each piece keeps the result exact. That case moves what
+   the single scan moves.
+
+Whichever of #780 and this work merges second adapts to the other. If this lands first, the key
+scan and the piece split change in #780's branch. If #780 lands first, this work adds the
+range-crossing split. The design is the same either way.
+
+## 5. Refusals
+
+- **Ranged column type.** `is_range_type` holds for it: an integer, timestamp or date column.
+  Float ranges are refused for now (ITL-1477), with the same message as a single range and
+  `filter` as the remedy. Strings and binary values are refused too (collation).
+- **Bounds.** Exactly the column's Python type, held exactly by the column's Arrow type
+  (`check_value_for_column(..., require_exact=True)`). Nothing is converted, rounded or clamped:
+  `-1` on an unsigned column is refused, and so is a naive datetime on a zoned column.
+- **`by` values.** The checks of `cols(...).is_in` apply: exact type, exact fit, and the float
+  rule (`check_float_equality`: a `-0.0` or NaN `by` value is refused, ITL-1480). They are
+  checked on the arguments as given, before merging (`check_float_equalities` learns the node).
+- **Columns.** An unknown column is refused with the list of the table's columns. So is a field
+  path (`col("info").field("t")`), as for every restriction, and a column stored as SpiralDB
+  entry references.
+- **Other node types.** Unchanged: `|`, `~` of a comparison, `!=`, null tests and two-column
+  comparisons are refused. The message gains `in_ranges`.
+- **A defining `limit`.** It refuses any added condition, as today.
+
+## 6. Test plan
+
+Fake SDK (`tests/test_databases/fake_spiral_sdk.py`, which honours `key_ranges`). New
+`tests/test_core/sources/test_spiraldb_table_source_range_membership.py`, plus condition unit
+tests in `tests/test_types/`.
+
+- **Condition unit tests:** construction checks (every refusal in 2.2); merging (overlapping,
+  touching under each `closed`, `"none"` not merged, integers not merged by adjacency); equality
+  and hash (order of rows, split versus merged spellings, `by` named in either order with the rows
+  permuted, different `closed`); `text()` and `canonical_text()` (short and summarised);
+  `to_config`/`from_config` round trip (datetime, date and int bounds, several `by` columns), and
+  `from_config` refusing a malformed saved node.
+- **Several items (CLAUDE.md, ITL-1236):**
+  - two or more windows, two or more prefixes, two `by` columns, given in more than one order
+    (rows shuffled, `by` named in both orders), asserting identical rows, condition and saved
+    config;
+  - a table with two or more tag (key) columns and two or more data columns, in more than one
+    key layout: `(session, t, unit)`, `(session, unit, t)`, `(t, session)`;
+  - the ranged column as a key column and as a data column.
+- **Semantics on the fake:**
+  - several windows; overlapping and touching windows; windows per prefix;
+  - a prefix with no window, and an equality on a `by` column that excludes some windows;
+  - a plain range on `c` that clips windows; two `in_ranges` nodes on one column;
+  - combined with `cols(...).is_in` (ITL-2242), in every key layout above;
+  - `where().where()` chaining; `limit` after the exact check; nulls.
+- **Plans (calls recorded by the fake):**
+  - one key range per (prefix, window); clipped and dropped windows;
+  - the cap: a set past `_MAX_KEY_RANGES` joins the smallest gaps first and never joins two
+    prefixes, and points at the cap give one range per point;
+  - the fallback: covering bounds in the filter;
+  - `_PlanningWork` reached: ranges bare, rows unchanged.
+- **Exactness on a large synthetic keyed table:** about 200k rows over 20 sessions, 500 windows
+  per session, random gaps, some touching. The restricted read must equal an independent pyarrow
+  evaluation of the windows, for each key layout and with the cap forced low (rows unchanged by
+  the plan).
+- **Sync and async:** `as_table()`, `iter_data()`, `async_iter_data()`, `snapshot_batch_streams()`
+  and a job run (sync and async orchestrators) give the same rows.
+- **Identity** (section 3), and the saved job round trip: save, load, the same condition, the same
+  rows.
+- **`max_scan_bytes`:** an `in_ranges` on the leading key column is never checked, and one that
+  leaves the leading key column free is.
+- **PR #780** (whichever lands second): a marked table reads the same rows; no piece's key range
+  spans the gap between two windows; the key scan applies the exact check when the columns are
+  key columns.
+- **`PollingSource.where`** with `in_ranges`: exact, every polled key still recorded.
+- **`Filter`** refuses the node, naming the alternative.
+- **Order invariance** (`tests/test_core/test_order_invariance.py`): a restricted source case
+  with the rows and the `by` columns permuted.
+
+## 7. Open questions, each with a recommendation
+
+- **Q1. Spelling and `closed`.** I recommend B, `col(c).in_ranges(rows, by=..., closed=...)`,
+  with `closed` required. Alternative: default `"both"`, consistent with `between`.
+- **Q2. The cap on key ranges sent.** I recommend `_MAX_KEY_RANGES = 4_096` (as
+  `_MAX_KEY_POINTS`), with the smallest-gap join past it. I would like one live measurement
+  first, on a throwaway synthetic table: one read of N windows as N key ranges, against one
+  covering range plus the local check, for N in {10, 100, 1,000, 4,000}, in absolute seconds and
+  rows transferred. It needs the coordinator's go-ahead.
+- **Q3. Contradictions.** I recommend keeping them: zero rows, no refusal, consistent with
+  `combined` and with ranges today. The alternative is to refuse an `in_ranges` whose windows are
+  all clipped away by other ranges on `c`.
+- **Q4. An OR of windows in the scan filter when no key range carries them.** I recommend
+  deferring it: covering bounds only for now, and a follow-up measured with ITL-2252.
+- **Q5. `Filter` accepting `in_ranges`.** I recommend deferring it: `Filter` refuses the node in
+  this version (as `TupleMembership`). Accepting it later puts the canonical form into `Filter`'s
+  identity, which is a hash decision of its own.
+- **Q6. Merging at construction.** I recommend it: equality by the rows selected and a smaller
+  saved form. The cost is that `text()` shows the merged windows, not the ones given.
+
+## 8. Not in this version
+
+- compact saved forms and large-set text beyond the existing summary (ITL-2243);
+- a range folded into a tuple plan in general (ITL-2243), beyond what `by` gives here;
+- string or float ranges;
+- `Filter` support;
+- an OR of windows in the scan filter;
+- any per-range cost model beyond the cap.
