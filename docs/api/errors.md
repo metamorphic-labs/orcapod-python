@@ -54,6 +54,8 @@ These exceptions and warnings report problems identifying, binding, or reading s
 
 ::: orcapod.errors.SpiralDBScanEstimateWarning
 
+::: orcapod.errors.SpiralDBKeyPlannedReadError
+
 ::: orcapod.errors.UnboundSourceError
 
 ::: orcapod.errors.SourceSpecMismatchError

@@ -154,6 +154,15 @@ class TestRecoveryOfARefusedRead:
         # ten keys hands out two more before its refusal; the eight left are halved.
         assert key_planned_piece_rows(project.table_id) == 4
 
+    def test_pieces_planned_before_a_halving_start_at_the_smaller_size(
+        self, project, budget
+    ):
+        _source().as_table()
+
+        # The single scan and the first piece of the first leading value are refused;
+        # the second leading value's keys are read four at a time from the start.
+        assert sum(r.refused for r in _full_scans()) == 2
+
     def test_the_rows_come_in_key_order_through_the_connector(self, project, budget):
         with SpiralDBKeyedConnector(_PROJECT, "default") as connector:
             batches = list(connector.lookup_table("wide").scan_batches())

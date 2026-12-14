@@ -2601,6 +2601,11 @@ class SpiralDBTable:
         left = limit
         while pending:
             first, stop = pending.popleft()
+            if stop - first > size:
+                # Planned before a refusal halved the size: split it now.
+                smaller = piece_bounds(leading, first, stop, size)
+                (first, stop), rest = smaller[0], smaller[1:]
+                pending.extendleft(reversed(rest))
             failures = 0
             while first < stop:
                 try:

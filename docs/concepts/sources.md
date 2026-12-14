@@ -1111,8 +1111,39 @@ print(Condition.of(day=day, started=started, recorded=recorded))
   `SourceTooLargeError`) above it, naming the leading key column. Fix that column by an
   equality or a one-value membership, or bound it by a range; pass
   `max_scan_bytes=None` to the source for an intended full scan. When SpiralDB gives
-  no estimate, the read goes on with a `SpiralDBScanEstimateWarning`. A read with a key
-  range, an unrestricted read (`max_rows` governs it) and `head()` are not checked.
+  no estimate, the read goes on with a `SpiralDBScanEstimateWarning`. A keyed table
+  plans no splits today, so SpiralDB gives no estimate for it: such a read warns and is
+  never refused. A read with a key range, an unrestricted read (`max_rows` governs it)
+  and `head()` are not checked.
+- **A table too large for one scan.** SpiralDB answers each read request within a
+  memory budget (512 MiB). A keyed table written in many writes over overlapping keys
+  can need more than that for one scan of its wide columns, even when the table is
+  smaller: SpiralDB then refuses the read (`Scandal:BudgetExceeded`), often after handing
+  out some rows. A scan of the key columns alone, and a scan of a few keys' full rows,
+  stay far below the budget. So every read is one scan first, as before; when SpiralDB
+  refuses it for its budget, the source switches to a *key-planned read*:
+    1. One scan of the key columns, with the conditions of the restriction on key
+       columns applied by SpiralDB (all keys for a restriction on data columns only).
+    2. The matching keys, in key order, are split into pieces: each piece holds keys of
+       one value of the leading key column, at most a piece size (1,024 keys at first).
+    3. Each piece's full rows are read by one scan of its key range, with the whole
+       restriction applied, data columns included. A restriction on a later key column
+       whose rows share one leading value is one narrow key range.
+  The refused read goes on after its last row, at the same table version, so no row
+  is repeated or left out. A piece SpiralDB refuses goes on after its last row,
+  halved; another failure of a piece is retried twice. When one key alone is still
+  refused, or a piece keeps failing, the read raises `SpiralDBKeyPlannedReadError`
+  naming the table and the key or the piece: a read never ends incomplete as if it
+  were complete. After a refusal the table is marked in memory, by its SpiralDB table
+  id, with the piece size that read: every later read of that table in the same
+  process, by any source object, takes the key-planned path at once. The mark is in no
+  hash, identity, configuration or saved job, and a new process starts with none. The
+  rows, their hashes and record IDs are those of one scan.
+  A key-planned read of a restriction on data columns only reads the whole table, piece
+  by piece, and warns as above when it has a `max_scan_bytes`. The layout that reads
+  fastest puts the selective key columns first in the key: a restriction on them is a
+  key range from the start. Writing a table in fewer writes over disjoint keys (each at
+  most 512 MiB, SpiralDB's limit for one write) lets SpiralDB read it in one scan.
 - **Exact values.** An integer column takes a Python `int`, a float column takes a Python
   `float`, a date column takes a `datetime.date`, and a timestamp column takes a
   `datetime.datetime`. A float column without a logical type also takes a Python `int`.
