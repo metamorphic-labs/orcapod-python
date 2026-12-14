@@ -1758,6 +1758,8 @@ def _window_ranges(
         lower: tuple[Any, Any, bool] | None,
         upper: tuple[Any, Any, bool] | None,
     ) -> tuple[tuple[Any, Any, bool], tuple[Any, Any, bool]] | None:
+        """Return a window's ends narrowed by a point's bounds, or ``None`` when no
+        key is left: the ends cross, or they are equal and either is exclusive."""
         start = _tightest([low, *([lower] if lower else [])], lower=True)
         end = _tightest([high, *([upper] if upper else [])], lower=False)
         assert start is not None and end is not None

@@ -520,3 +520,25 @@ def test_filter_of_an_or_of_ranges_is_unchanged():
     assert out.pipeline_hash().to_string() == (
         "semantic_v1:0f1189cc2faec72ed8a5cf5b8ce9403a92bf80dcac5b83fc2e210144c9044403"
     )
+
+
+def test_equal_prefixes_of_two_python_types_are_refused():
+    """CodeRabbit (major): ``1`` and ``1.0`` name one stored value; kept as two
+    prefixes, matching could miss a row or never use the second's windows."""
+    with pytest.raises(ValueError, match=r"\(1,\) and \(1\.0,\) name the same"):
+        col("t").in_ranges([(1, 0, 5), (1.0, 10, 15)], by="s", closed="left")
+    alone = col("t").in_ranges([(1.0, 0, 5), (1.0, 10, 15)], by="s", closed="left")
+    table = pa.table({"s": [1.0, 1.0, 2.0], "t": pa.array([2, 12, 2], pa.int64())})
+    assert filter_table(table, alone)["t"].to_pylist() == [2, 12]
+
+
+def test_combined_keeps_a_negative_zero_or_of_ranges():
+    """CodeRabbit (outside the diff): an or of ranges with ``s == -0.0`` beside the
+    same or with ``0.0`` is kept, so a source's float check still sees ``-0.0``."""
+
+    def windows(zero: float) -> Condition:
+        return _window("t", 0, 1, "left", s=zero) | _window("t", 5, 6, "left", s=zero)
+
+    combined = where_condition(windows(0.0), windows(-0.0))
+    (node,) = combined.range_memberships()
+    assert str(node.rows[0][0]) == "-0.0"

@@ -60,6 +60,7 @@ _WINDOWS = [
 
 
 def _table() -> pa.Table:
+    """Return four sessions of 60 times and two units; ``v`` holds nulls."""
     sessions, times, units = [], [], []
     for session in _SESSIONS:
         for t in range(_TIMES):
@@ -84,6 +85,7 @@ _TABLE_IDS: dict[str, str] = {}
 
 
 def _name(layout: str) -> str:
+    """Return the name of the table of ``layout``."""
     return "w_" + layout.replace("-", "_")
 
 
@@ -110,12 +112,15 @@ def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
 
 
 def _source(layout: str = "session-t-unit", **kwargs: Any) -> SpiralDBTableSource:
+    """Return a source over the table of ``layout``; session, t and unit are tags."""
     kwargs.setdefault("tag_only_columns", True)
     kwargs.setdefault("tag_columns", ["session", "t", "unit"])
     return SpiralDBTableSource(_PROJECT, _name(layout), **kwargs)
 
 
 def _keys(table: pa.Table) -> list[tuple[str, int, int]]:
+    """Return the ``(session, t, unit)`` keys of ``table``, sorted (never the read's
+    own order: compare rows, not scan order)."""
     return sorted(
         zip(
             cast("list[str]", table["session"].to_pylist()),
@@ -127,6 +132,7 @@ def _keys(table: pa.Table) -> list[tuple[str, int, int]]:
 
 
 def _expected(keep: Callable[[dict[str, Any]], bool]) -> list[tuple[str, int, int]]:
+    """Return the sorted keys of the rows of ``_table()`` that ``keep`` admits."""
     return _keys(pa.Table.from_pylist([r for r in _table().to_pylist() if keep(r)]))
 
 
@@ -139,6 +145,7 @@ def _in_windows(
     high_in = closed in ("both", "right")
 
     def keep(row: dict[str, Any]) -> bool:
+        """Return whether a window of the row's session holds its value."""
         value = row[column]
         if value is None:
             return False
@@ -153,6 +160,7 @@ def _in_windows(
 
 
 def _ranges(scan: Any) -> list[tuple[tuple[Any, ...], bool, tuple[Any, ...], bool]]:
+    """Return a scan's key ranges as (start values, inclusive, end values, inclusive)."""
     assert scan.key_ranges is not None
     return [
         (
@@ -166,6 +174,7 @@ def _ranges(scan: Any) -> list[tuple[tuple[Any, ...], bool, tuple[Any, ...], boo
 
 
 def _membership(closed: str = "left") -> Condition:
+    """Return ``_WINDOWS`` as a membership by session."""
     return col("t").in_ranges(_WINDOWS, by="session", closed=closed)  # pyright: ignore[reportArgumentType]  # one of the four
 
 
@@ -176,6 +185,8 @@ def _membership(closed: str = "left") -> Condition:
 
 @pytest.mark.parametrize("layout", list(_LAYOUTS))
 class TestSemantics:
+    """The rows read equal an independent evaluation, in every key layout."""
+
     @pytest.mark.parametrize("closed", ["left", "both", "right", "none"])
     def test_rows_are_the_windows_of_their_session(self, project, layout, closed):
         restricted = _source(layout).where(_membership(closed))
@@ -246,10 +257,14 @@ class TestSemantics:
             lambda r: r["v"] is not None and (0 <= r["v"] < 40 or 100 <= r["v"] < 130)
         )
 
-    def test_limit_counts_matching_rows(self, project, layout):
+    def test_limit_keeps_the_first_matching_rows_in_key_order(self, project, layout):
+        """The limit counts matching rows only, and a SpiralDB scan hands rows out in
+        key order: the rows are the first five matching keys of the layout."""
         table = _source(layout, limit=5).where(_membership()).as_table()
-        assert table.num_rows == 5
-        assert set(_keys(table)) <= set(_expected(_in_windows(_WINDOWS)))
+        names = _LAYOUTS[layout]
+        matching = [r for r in _table().to_pylist() if _in_windows(_WINDOWS)(r)]
+        first = sorted(matching, key=lambda r: tuple(r[n] for n in names))[:5]
+        assert _keys(table) == sorted((r["session"], r["t"], r["unit"]) for r in first)
 
 
 # -----------------------------------------------------------------------------
@@ -290,6 +305,7 @@ def test_the_ranged_column_in_every_role(project, role, reverse):
     restricted = source.where(_membership())
 
     def key(tag: Any, data: Any) -> tuple[Any, ...]:
+        """Return the row's ``(session, t, unit)``."""
         row = {**tag.as_dict(), **data.as_dict()}
         return row["session"], row["t"], row["unit"]
 
@@ -307,6 +323,8 @@ def test_the_ranged_column_in_every_role(project, role, reverse):
 
 
 class TestPlan:
+    """The key ranges and filter a read sends (recorded by the fake)."""
+
     def test_one_key_range_per_prefix_and_window(self, project):
         _source().where(_membership()).as_table()
         assert _ranges(fake_spiral_sdk.scan_log[-1]) == [
@@ -437,6 +455,7 @@ _BIG_WINDOWS = 500
 
 
 def _big_windows() -> list[tuple[str, int, int]]:
+    """Return 500 windows per session, some touching, with random gaps."""
     rng = random.Random(2245)
     windows = []
     for s in range(_BIG_SESSIONS):
@@ -477,12 +496,12 @@ def test_exact_on_a_large_table(tmp_path, monkeypatch, keys, cap):
     )
     windows = _big_windows()
     # The independent evaluation: per session, a row is kept when a window holds t.
-    keep = np.zeros(n, dtype=bool)
-    session_of = np.repeat(np.arange(_BIG_SESSIONS), _BIG_TIMES * 2)
-    t_of = np.tile(np.repeat(np.arange(_BIG_TIMES), 2), _BIG_SESSIONS)
+    # One flag per (session, time), set window by window, repeated for the two units
+    # (rows are session-major, then time, then unit).
+    in_window = np.zeros((_BIG_SESSIONS, _BIG_TIMES), dtype=bool)
     for session, low, high in windows:
-        s = int(session[1:])
-        keep |= (session_of == s) & (t_of >= low) & (t_of < high)
+        in_window[int(session[1:]), low:high] = True
+    keep = np.repeat(in_window.reshape(-1), 2)
     wanted = sorted(
         zip(
             cast("list[int]", rows.filter(pa.array(keep))["v"].to_pylist()),
@@ -512,6 +531,7 @@ def test_every_read_path_gives_the_same_rows(project):
     restricted = _source().where(_membership())
 
     def rows(pairs: Iterable[tuple[Any, Any]]) -> list[dict[str, Any]]:
+        """Return each pair as one dict of every column."""
         return [
             {**t.as_dict(all_info=True), **d.as_dict(all_info=True)} for t, d in pairs
         ]
@@ -533,6 +553,7 @@ def test_every_read_path_gives_the_same_rows(project):
 
 
 def _plain(row: dict[str, Any]) -> dict[str, Any]:
+    """Return a row as sorted text, for comparing rows in any order."""
     return {k: str(v) for k, v in sorted(row.items())}
 
 
@@ -595,6 +616,8 @@ def test_a_job_reports_and_reloads_the_restriction(project, tmp_path, orchestrat
 
 
 class TestScanBound:
+    """``max_scan_bytes`` applies only when no key range is planned (ITL-2259)."""
+
     def test_windows_on_the_leading_key_are_never_checked(self, project, monkeypatch):
         monkeypatch.setattr(fake_spiral_sdk, "split_estimates", [10**12])
         restricted = _source(max_scan_bytes=1).where(_membership())
@@ -618,6 +641,8 @@ class TestScanBound:
 
 
 class TestKeyPlanned:
+    """A table read in key-planned pieces (ITL-2026) reads the same rows."""
+
     @pytest.mark.parametrize("layout", list(_LAYOUTS))
     def test_a_marked_table_reads_the_same_rows(self, project, layout):
         expected = _keys(_source(layout).where(_membership()).as_table())
@@ -731,3 +756,33 @@ def test_temporal_windows(tmp_path, arrow_type, values, windows, ranged, keys):
         else:
             assert "t >=" in str(scan.filter) and "t <=" in str(scan.filter)
         fake_spiral_sdk.scan_log.clear()
+
+
+def test_a_negative_zero_or_beside_a_positive_zero_one_is_refused(tmp_path):
+    """CodeRabbit (outside the diff): ``where(p, n)``, ``n`` the same or of ranges as
+    ``p`` with ``s == -0.0``, is refused as ``where(n)`` is; it used to keep ``p``."""
+
+    def windows(zero: float) -> Condition:
+        return (col("s") == zero) & (col("t") >= 0) & (col("t") < 1) | (
+            col("s") == zero
+        ) & (col("t") >= 5) & (col("t") < 6)
+
+    rows = pa.table(
+        {
+            "k": pa.array([1, 2], pa.int64()),
+            "s": pa.array([0.0, 1.0]),
+            "t": pa.array([0, 5], pa.int64()),
+        }
+    )
+    with fake_spiral_sdk.install(tmp_path / "spiral"):
+        project = fake_spiral_sdk.ExternalProject(_PROJECT)
+        project.create_table(
+            "default.zeros", key_schema=pa.schema([rows.schema.field("k")])
+        ).write(rows)
+        source = SpiralDBTableSource(_PROJECT, "zeros", tag_only_columns=True)
+        for args in ((windows(0.0), windows(-0.0)), (windows(-0.0),)):
+            with pytest.raises(TypeError, match=r"no equality to -0\.0"):
+                source.where(*args)
+        assert source.where(windows(0.0)).condition == col("t").in_ranges(
+            [(0.0, 0, 1), (0.0, 5, 6)], by="s", closed="left"
+        )

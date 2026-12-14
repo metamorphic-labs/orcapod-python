@@ -948,7 +948,8 @@ When the ranged column is the key column right after the key prefix that the `by
 (and other conditions) fix, each window of each prefix is one key range: with key
 `(session, timestamp, unit_id)`, only the rows inside the windows are read. Up to 4,096
 ranges are sent; past that, the windows of one prefix nearest each other are joined, never
-two prefixes' windows. Otherwise the scan filter takes the least low end and the greatest
+two prefixes' windows. The one exception: when the prefixes alone reach that number, each
+sends one range over its windows, so as many ranges are sent as there are prefixes. Otherwise the scan filter takes the least low end and the greatest
 high end of the windows. Either way, every row is matched exactly after the read, before any
 `limit`.
 

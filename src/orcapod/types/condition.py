@@ -1510,6 +1510,8 @@ def _range_condition(
     groups: dict[
         tuple[object, ...], tuple[tuple[object, ...], list[tuple[Any, Any]]]
     ] = {}
+    # Each prefix's values, by Python equality, to the hash keys of its group.
+    equal_prefixes: dict[tuple[object, ...], tuple[object, ...]] = {}
     count = 0
     for row in ranges:
         if not isinstance(row, (tuple, list)):
@@ -1579,6 +1581,15 @@ def _range_condition(
             )
         held = tuple(values[i] for i in order)
         key = tuple(_condition_hash_key(v) for v in held)
+        # Python equality (1 == 1.0) names one stored value: two such prefixes of other
+        # types would be two groups here and one prefix when rows are matched.
+        named = equal_prefixes.setdefault(held, key)
+        if named != key:
+            other = groups[named][0]
+            raise ValueError(
+                f"{shown}: the prefixes {other!r} and {held!r} name the same "
+                "values with other Python types; write each prefix one way"
+            )
         group = groups.get(key)
         if group is None:
             groups[key] = (held, [(low, high)])
@@ -2369,8 +2380,9 @@ class Condition:
             bucket = kept_by_key.setdefault(_node_hash_key(node), [])
             duplicate = next((i for i in bucket if same_node(node, children[i])), None)
             if duplicate is not None:
-                # Keep a signed-zero membership available for source validation.
-                if _membership_has_negative_zero(node):
+                # Keep a signed-zero requirement available for source validation,
+                # also inside an or (ITL-2245: an or of ranges is normalised later).
+                if _has_negative_zero(node):
                     children[duplicate] = node
                 continue
             bucket.append(len(children))
@@ -2660,8 +2672,8 @@ def _membership_has_negative_zero(node: Node) -> bool:
 
 def _has_negative_zero(node: Node) -> bool:
     """Return whether ``node`` requires a column to equal ``-0.0`` (an equality, a
-    membership or a prefix value), anywhere in an ``AllOf``."""
-    if isinstance(node, AllOf):
+    membership or a prefix value), anywhere in an ``AllOf`` or an ``AnyOf``."""
+    if isinstance(node, (AllOf, AnyOf)):
         return any(_has_negative_zero(child) for child in node.children)
     if isinstance(node, Term) and node.operator == EQUALS:
         return node.value == 0.0 and _matched_by_bits(node.value)

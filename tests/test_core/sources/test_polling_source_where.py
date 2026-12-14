@@ -545,6 +545,8 @@ _WINDOWS = [("a", 2, 4), ("b", 1, 2), ("c", 2, 3), ("a", 1, 2)]
 def test_in_ranges_is_exact_over_several_batches(
     tag_columns: tuple[str, ...], reverse: bool
 ) -> None:
+    """Every batch is matched exactly against the windows of each unit, whatever the
+    tag order or the order of the windows."""
     windows = list(reversed(_WINDOWS)) if reverse else _WINDOWS
     restricted = _source(tag_columns).where(
         col("trial").in_ranges(windows, by="unit", closed="left")
@@ -559,6 +561,7 @@ def test_in_ranges_is_exact_over_several_batches(
 
 
 def test_an_or_of_ranges_is_the_in_ranges_condition() -> None:
+    """``where`` reads an or of ranges as ``in_ranges``: one condition, the same rows."""
     written = None
     for unit, low, high in _WINDOWS:
         window = (col("unit") == unit) & (col("trial") >= low) & (col("trial") < high)
@@ -573,6 +576,7 @@ def test_an_or_of_ranges_is_the_in_ranges_condition() -> None:
 
 
 def test_in_ranges_on_a_date_data_column() -> None:
+    """A data column of dates takes windows too (``closed="both"``)."""
     restricted = _source().where(
         col("day").in_ranges(
             [
@@ -592,6 +596,8 @@ def test_in_ranges_on_a_date_data_column() -> None:
 
 
 def test_in_ranges_still_records_every_polled_key() -> None:
+    """Both copies of the repeated key ``(b, 1)`` lie outside the restriction: the
+    repeat is still refused, so keys are tracked also for rows the source drops."""
     restricted = _source(impl=_RepeatsAKey()).where(
         col("trial").in_ranges([("a", 1, 3)], by="unit", closed="left"),
         col("trial").in_ranges([("a", 5, 6), ("a", 1, 3)], by="unit", closed="left"),
@@ -602,6 +608,7 @@ def test_in_ranges_still_records_every_polled_key() -> None:
 
 
 def test_in_ranges_config_round_trip() -> None:
+    """The restriction is saved and loaded with the source."""
     restricted = _source().where(
         col("trial").in_ranges(_WINDOWS, by="unit", closed="left")
     )
