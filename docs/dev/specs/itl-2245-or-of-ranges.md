@@ -474,9 +474,15 @@ share. The node plugs into `_plan_read`, so both paths plan it identically:
      yields only matching keys.
    - Pieces are split at one leading-key value and the piece size, as #780 does, and also where
      the keys cross from one window into the next. Windows here are the node's merged windows,
-     not the planned key ranges, which the cap may have joined across a gap (4.2). A piece
-     therefore never spans the gap between two windows: its range `[first key, last key]` reads
-     no row between windows, even where the single scan's plan joined them.
+     not the planned key ranges, which the cap may have joined across a gap (4.2). Where the
+     windows are planned as key ranges (4.1, the first two cases), the keys of one window of one
+     prefix are contiguous in key order. So a piece never spans the gap between two windows:
+     its range `[first key, last key]` reads no row between windows, even where the single
+     scan's plan joined them. In every other layout no such guarantee is made. Take key
+     `(session, t, unit)` with the windows on `unit`: the keys of one window are interleaved
+     with keys the exact check removes. A piece's range may then read those keys again, as #780's
+     pieces already do for any local check. The exact check on the piece keeps the rows exact;
+     only the transfer is larger.
    - Each piece applies the whole `where`, including the exact check.
 3. **When `c` is not a key column**: the key scan returns every key of the prefix ranges, and the
    pieces read them. The exact check on each piece keeps the result exact. That case moves what
@@ -548,9 +554,10 @@ tests in `tests/test_types/`.
   rows.
 - **`max_scan_bytes`:** an `in_ranges` on the leading key column is never checked, and one that
   leaves the leading key column free is.
-- **PR #780** (whichever lands second): a marked table reads the same rows; no piece's key range
-  spans the gap between two windows, also where the cap joined them in the single scan's plan
-  (the cap forced low); the key scan applies the exact check when the columns are
+- **PR #780** (whichever lands second): a marked table reads the same rows; where the windows are
+  planned as key ranges, no piece's key range spans the gap between two windows, also where the
+  cap joined them in the single scan's plan (the cap forced low); with windows on a later key
+  column (`(session, t, unit)`, windows on `unit`) the rows are still exact; the key scan applies the exact check when the columns are
   key columns.
 - **`PollingSource.where`** with `in_ranges`: exact, every polled key still recorded.
 - **`Filter`** refuses the node, naming the alternative. `Filter` still accepts a general `|`,

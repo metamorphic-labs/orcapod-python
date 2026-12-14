@@ -266,6 +266,7 @@ def main() -> None:
             )
     except Exception:
         say(traceback.format_exc())
+        raise
     finally:
         url = (
             f"{_service_address(client)}/v1/tables/"
