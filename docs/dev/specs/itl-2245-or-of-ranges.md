@@ -1,9 +1,8 @@
 # ITL-2245: an OR of ranges on one column in SpiralDB `where()`
 
-Status: design only, no implementation yet. Revised on 2026-12-14 for the developer's decision:
+Status: decided; implemented on this branch (PR #781). Revised on 2026-12-14 for the developer's decision:
 `|` is accepted in a restriction for an OR of ranges on one column, normalised into the same
-node `in_ranges` builds (sections 1.2 and 1.3). Q1 to Q6 are decided (section 7). Q7 and Q8
-are open, with the developer. Read on
+node `in_ranges` builds (sections 1.2 and 1.3). Every question is decided (section 7). Read on
 `main` at b740f9e. It builds on ITL-998 (ranges in `where()`), ITL-1775 (key ranges from
 where clauses), ITL-2242 (key-tuple membership, `cols(...).is_in`), ITL-2254
 (`PollingSource.where`) and ITL-2259 (the `max_scan_bytes` guard). It also has to fit the open
@@ -588,7 +587,7 @@ tests in `tests/test_types/`.
 - **Order invariance** (`tests/test_core/test_order_invariance.py`): a restricted source case
   with the rows and the `by` columns permuted.
 
-## 7. Questions: Q1 to Q6 decided, Q7 and Q8 open
+## 7. Questions, all decided
 
 - **Q1. Spelling and `closed`.** DECIDED (2026-12-14):
   - Both spellings are accepted and normalised into one node (1.2, 1.3).
@@ -610,13 +609,19 @@ tests in `tests/test_types/`.
 - **Q6. Merging at construction.** DECIDED (2026-12-14): windows are merged at construction
   (2.3). This gives equality by the rows selected and a smaller saved form. The cost is that
   `text()` shows the merged windows, not the ones given.
-- **Q7. Where `|` is normalised.** OPEN, with the developer. I recommend normalising in the restriction only
+- **Q7. Where `|` is normalised.** DECIDED (2026-12-14): outside the OR operator. `|` only
+  builds the composite (the existing `AnyOf` of alternatives). The restriction normalises it
+  into the `in_ranges` form (`restriction_form`, through `where_condition`). `Filter`, and
+  `A | B` anywhere else, are unchanged. The recommendation, as written before the decision: I recommend normalising in the restriction only
   (`restriction_form`, called by `where_condition`; 1.3). Then `Filter` and a bare `A | B` are
   untouched, and every condition a source holds is spelling-independent. The alternative is to
   normalise in `Condition.__or__`. That makes `A | B == in_ranges(...)` as bare objects. But
   `Filter` would then have to accept `RangeMembership`, which is Q5, and the identity of a
   `Filter` built on such a `|` would move, which needs a list of moved provisional golden values.
-- **Q8. Which columns the equalities may name.** OPEN, with the developer. The decision speaks of equalities "on the
+- **Q8. Which columns the equalities may name.** DECIDED (2026-12-14), as recommended: the
+  equalities may name any columns. The windows are planned as key ranges only when the `by`
+  columns form the key prefix; otherwise the read sends covering bounds, and the exact check
+  follows. The reasoning, as written before the decision: the decision speaks of equalities "on the
   key-prefix columns". I read that as naming what the form is for, not as a new refusal. The
   `by` columns may be any columns of a supported type, for both spellings. When they make up a
   key prefix with `c` next, the windows are planned as key ranges (4.1). Otherwise the read
