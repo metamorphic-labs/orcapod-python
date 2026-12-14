@@ -679,6 +679,32 @@ class TestKeyPlanned:
                     lo <= start[1] and end[1] < hi for lo, hi in merged[start[0]]
                 )
 
+    def test_no_piece_spans_a_gap_between_two_prefix_points(self, project):
+        """CodeRabbit (spec, 4.6): with key (session, unit, t) and unit fixed by a
+        membership, two unit points share each session's windows; a piece must still
+        stop at the next unit, or its key range would reach that unit's gap."""
+        mark_key_planned(_TABLE_IDS["session-unit-t"], piece_rows=64)
+        fake_spiral_sdk.scan_log.clear()
+        windows = [("s0", 0, 10), ("s0", 20, 30)]
+        restricted = _source("session-unit-t").where(
+            col("t").in_ranges(windows, by="session", closed="left"),
+            col("unit").is_in([1, 2]),
+            # Clipped to the first window: unit 1's last matching key and unit 2's
+            # first are in the same window, with unit 1's gap between them.
+            col("t") < 10,
+        )
+        assert _keys(restricted.as_table()) == _expected(
+            lambda r: r["t"] < 10 and _in_windows(windows)(r)
+        )
+        pieces = [
+            s for s in fake_spiral_sdk.scan_log if s.columns is None and s.key_ranges
+        ]
+        assert pieces
+        for scan in pieces:
+            for start, _, end, _ in _ranges(scan):
+                assert start[:2] == end[:2]
+                assert any(lo <= start[2] and end[2] < hi for _, lo, hi in windows)
+
     def test_windows_on_a_later_key_column_stay_exact(self, project):
         windows = [("s0", 1, 2), ("s1", 2, 3)]
         source = _source()

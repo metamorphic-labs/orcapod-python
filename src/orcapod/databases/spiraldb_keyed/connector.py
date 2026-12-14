@@ -2567,7 +2567,8 @@ def _piece_groups(
     """Return the values whose changes split the matching keys into pieces (ITL-2026).
 
     The leading key column; with ``windowed`` (ITL-2245), a number per key that
-    changes where the leading value changes or the keys cross into another window,
+    changes where a prefix key column (every key column ahead of the windowed one)
+    changes value or the keys cross into another window,
     so ``piece_bounds`` never puts the keys of two windows into one piece.
 
     Args:
@@ -2583,14 +2584,19 @@ def _piece_groups(
     kinds = {name: found.field(name).type for name in found.names}
     batch = pa.RecordBatch.from_arrays(list(bounds), names=list(key_columns))
     window = _RangeCheck(windowed, kinds).positions(batch)
-    first = bounds[0]
     compute: Any = pc
-    changed = np.asarray(
-        compute.fill_null(
-            compute.not_equal(first.slice(1), first.slice(0, len(first) - 1)), True
-        ).to_numpy(zero_copy_only=False),
-        dtype=np.bool_,
-    ) | (window[1:] != window[:-1])
+    changed = window[1:] != window[:-1]
+    # Every key column ahead of the windowed one is the prefix: a change there is a
+    # new prefix point, whose keys a piece of the previous one must not reach. Two
+    # points can share one window when the prefix holds more than the by columns.
+    for column in bounds[: key_columns.index(windowed.column)]:
+        changed |= np.asarray(
+            compute.fill_null(
+                compute.not_equal(column.slice(1), column.slice(0, len(column) - 1)),
+                True,
+            ).to_numpy(zero_copy_only=False),
+            dtype=np.bool_,
+        )
     return pa.array(np.concatenate(([0], np.cumsum(changed))), type=pa.int64())
 
 

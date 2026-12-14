@@ -542,3 +542,13 @@ def test_combined_keeps_a_negative_zero_or_of_ranges():
     combined = where_condition(windows(0.0), windows(-0.0))
     (node,) = combined.range_memberships()
     assert str(node.rows[0][0]) == "-0.0"
+
+
+def test_a_repeated_empty_alternative_is_a_kept_contradiction():
+    """CodeRabbit (spec, 1.3): ``|`` keeps one copy of ``w``, so ``w | w`` reaches the
+    restriction as the plain range ``w`` and is kept (reading no row), while an empty
+    ``w`` beside another alternative is refused as an empty window."""
+    empty = (col("t") >= 5) & (col("t") < 5)
+    assert where_condition(empty | empty) == empty
+    with pytest.raises(ValueError, match="is empty"):
+        where_condition(empty | ((col("t") >= 7) & (col("t") < 9)))

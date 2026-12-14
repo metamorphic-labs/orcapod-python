@@ -169,7 +169,11 @@ Normalisation is done in one function of `types/condition.py`, `restriction_form
   `col(c).in_ranges(rows, by=..., closed=...)` would build.
 - It applies the checks of section 2.2 to those rows. An empty alternative is refused as an
   empty window, for example `(t >= a) & (t < a)`. So is `low > high`. Outside a `|`, a range
-  that selects no row stays a kept contradiction, as today.
+  that selects no row stays a kept contradiction, as today. `w | w` with `w` empty is not
+  refused: `|` keeps one copy of a repeated alternative when it builds the composite (Q7:
+  normalisation happens after `|`), so `restriction_form` receives `w` alone, a plain range,
+  and keeps it as a contradiction that reads no row (detection is ITL-2315). Tested in
+  `test_types_condition_in_ranges.py`.
 - It runs `check_float_equality` on each `by` value as given, before alternatives are grouped,
   as for `in_ranges` (section 5).
 
@@ -472,10 +476,13 @@ share. The node plugs into `_plan_read`, so both paths plan it identically:
      `c` and the `by` columns are key columns, the key scan applies the exact check too, so it
      yields only matching keys.
    - Pieces are split at one leading-key value and the piece size, as #780 does, and also where
-     the keys cross from one window into the next. Windows here are the node's merged windows,
+     the keys cross from one window into the next or into another prefix point (a change of any
+     key column ahead of `c`: with key `(session, unit, t)` and `unit` fixed by a membership,
+     two `unit` points share their session's windows, and one piece over both would reach the
+     first point's gap). Windows here are the node's merged windows,
      not the planned key ranges, which the cap may have joined across a gap (4.2). Where the
      windows are planned as key ranges (4.1, the first two cases), the keys of one window of one
-     prefix are contiguous in key order. So a piece never spans the gap between two windows:
+     prefix point are contiguous in key order. So a piece never spans the gap between two windows:
      its range `[first key, last key]` reads no row between windows, even where the single
      scan's plan joined them. In every other layout no such guarantee is made. Take key
      `(session, t, unit)` with the windows on `unit`: the keys of one window are interleaved
