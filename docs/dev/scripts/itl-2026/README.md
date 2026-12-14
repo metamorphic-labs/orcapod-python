@@ -3,8 +3,9 @@
 These probes ran against the live service with spiral-sdk 0.16.80, using throwaway
 synthetic keyed tables in a test project. Each table was dropped after its run. Each
 table has a two-column int64 key `(a, b)`, a small int64 column `gen`, and one wide
-column `v` of incompressible random bytes. Write `w` holds the keys with
-`b % WRITES == w`, so every write spans the whole key range: the writes overlap.
+column `v` of incompressible random bytes. By default write `w` holds the keys with
+`b % WRITES == w`, so every write spans the whole key range: the writes overlap. With
+`PROBE_LAYOUT=disjoint`, each write holds one contiguous run of `a` values instead.
 Output is redacted: no project, table name, table id or storage path appears.
 
 | Run | Script | Table |
@@ -13,6 +14,8 @@ Output is redacted: no project, table name, table id or storage path appears.
 | 2 | `probe_bounded_reads.py` | 30 x 40 = 1,200 rows of 1 MiB (1.2 GiB) in 12 overlapping writes plus one upsert |
 | 3 | `probe_budget_variants.py` | as run 2, without the upsert |
 | 4 | `probe_span_sizes.py` | as run 3 |
+| 5 | `probe_bounded_reads.py` (`PROBE_WRITES=1`, `PROBE_UPSERT=0`) | 1,200 rows of 1 MiB in one write (refused by the SDK at write time) |
+| 6 | `probe_bounded_reads.py` (`PROBE_WRITES=3`, `PROBE_LAYOUT=disjoint`, `PROBE_UPSERT=0`) | 1,200 rows of 1 MiB in 3 writes of disjoint key ranges (10 values of `a` each) |
 
 The raw output of each run is in `run<N>-output.txt`.
 
@@ -53,3 +56,11 @@ The raw output of each run is in `run<N>-output.txt`.
 7. **Order across pieces.** No splits exist, so the order of rows across splits cannot
    be measured. Key-range pieces read in key order return every key once, with the
    upserted values (run 1: 2,800 rows, as the key-only count).
+8. **Without overlap, the same data reads whole in one request.** Run 6 stores run 2's
+   1.2 GiB in 3 writes of disjoint key ranges. Today's single scan reads all 1,200
+   rows in 15.6 s with no refusal. On run 2's overlapping table, the same read is
+   refused after 11 rows. Ten key-range pieces take 45.2 s, and the filter `b == 7`
+   takes 14.4 s. One write cannot hold the whole table: the SDK refuses a keyed append
+   above its 512 MiB Arrow staging budget (`Keyed write exceeded the 536870912-byte
+   Arrow staging budget`, run 5). So a writer must split such a table into writes of
+   at most 512 MiB, and keep their key ranges disjoint.

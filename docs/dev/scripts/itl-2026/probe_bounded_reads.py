@@ -51,6 +51,10 @@ B_VALUES = int(os.environ.get("PROBE_B", "40"))
 VALUE_BYTES = int(os.environ.get("PROBE_VALUE_BYTES", str(256 * 1024)))
 WRITES = int(os.environ.get("PROBE_WRITES", "3"))
 SKIP_SLOW = os.environ.get("PROBE_SKIP_SLOW") == "1"
+# "overlapping": write w holds the keys with b % WRITES == w (every write spans the
+# key range); "disjoint": write w holds one contiguous run of a values.
+LAYOUT = os.environ.get("PROBE_LAYOUT", "overlapping")
+UPSERT = os.environ.get("PROBE_UPSERT", "1") == "1"
 BATCH_ROWS = 8_192
 SMALL_READ_AHEAD = 32 * 1024 * 1024
 SMALL_BATCH_ROWS = 16
@@ -80,7 +84,11 @@ def rows_for(b_residue: int, generation: int) -> pa.Table:
     a, b, gen = [], [], []
     for ai in range(A_VALUES):
         for bi in range(B_VALUES):
-            if bi % WRITES == b_residue:
+            if LAYOUT == "disjoint":
+                mine = ai * WRITES // A_VALUES == b_residue
+            else:
+                mine = bi % WRITES == b_residue
+            if mine:
                 a.append(ai)
                 b.append(bi)
                 gen.append(generation)
@@ -139,13 +147,16 @@ def main() -> None:
         say(
             f"table: key (a int64, b int64), {A_VALUES} x {B_VALUES} = {total} rows, "
             f"v = {VALUE_BYTES:,} random bytes, about {total * VALUE_BYTES / 2**20:.0f} "
-            f"MiB of values, written in {WRITES} overlapping writes plus one upsert"
+            f"MiB of values, written in {WRITES} {LAYOUT} writes"
+            + (" plus one upsert" if UPSERT else "")
         )
         for residue in range(WRITES):
             start = time.perf_counter()
             table = table.append(rows_for(residue, 1))
             say(f"write {residue + 1}: {time.perf_counter() - start:.1f} s")
         # Upsert: every b of a == UPSERT_A again, with generation 2.
+        if not UPSERT:
+            say("no upsert write")
         a = [UPSERT_A] * B_VALUES
         b = list(range(B_VALUES))
         upsert = pa.table(
@@ -157,8 +168,9 @@ def main() -> None:
             }
         )
         start = time.perf_counter()
-        table = table.append(upsert)
-        say(f"upsert write: {time.perf_counter() - start:.1f} s")
+        if UPSERT:
+            table = table.append(upsert)
+            say(f"upsert write: {time.perf_counter() - start:.1f} s")
         say(f"snapshot version_id={table.version_id}")
 
         # Key-only count.
