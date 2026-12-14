@@ -1,6 +1,9 @@
 # ITL-2245: an OR of ranges on one column in SpiralDB `where()`
 
-Status: design only, awaiting the developer's review (no implementation yet). Read on
+Status: design only, no implementation yet. Revised on 2026-12-14 for the developer's decision:
+`|` is accepted in a restriction for an OR of ranges on one column, normalised into the same
+node `in_ranges` builds (sections 1.2 and 1.3). The cap and Q3 to Q8 remain recommendations
+awaiting the developer. Read on
 `main` at b740f9e. It builds on ITL-998 (ranges in `where()`), ITL-1775 (key ranges from
 where clauses), ITL-2242 (key-tuple membership, `cols(...).is_in`), ITL-2254
 (`PollingSource.where`) and ITL-2259 (the `max_scan_bytes` guard). It also has to fit the open
@@ -75,7 +78,14 @@ is the ranged one.**
   the last column would be special, so the order would count for one builder and not for the
   other. That is an exception to "order never counts" that we would have to document.
 
-### 1.2 Recommendation: B
+### 1.2 Decision: A and B, one node
+
+The developer decided (2026-12-14) that a restriction takes both spellings. B is the bulk form;
+A is accepted for an OR of ranges on one column (section 1.3). Both build one node: a restriction
+normalises the `|` spelling into the node B builds. So the two spellings give equal conditions,
+and the answer to A's objections is the normal form. Equality, the conflict checks, `text()`,
+`to_config`/`from_config`, `RunSummary` and saved jobs never see which spelling was used. C is
+not taken.
 
 B keeps `Condition` as the one restriction class: a new node, `RangeMembership`, joins
 `TupleMembership` in the same tree. The ranged column is the one `col()` names, so no column order
@@ -99,8 +109,122 @@ like `is_in`, and its argument is a set of rows.
 - `Filter` refuses it in this version, as it refuses `TupleMembership`: `check_filter_condition`
   names the node and points to `|` of `between`. Accepting it in `Filter` would put a new form
   into an operator's identity. That is deferred (open question Q5).
-- `|` stays refused in a restriction. The refusal message names `in_ranges` as the way to read
-  several windows.
+- `closed` stays required for `in_ranges` (Q1 stands for it). The `|` spelling needs no
+  `closed`: its comparison operators state it (section 1.3).
+
+### 1.3 The `|` spelling
+
+#### What is accepted
+
+```python
+# by=(): one column, several windows
+src.where(((col("t") >= a1) & (col("t") < b1)) | ((col("t") >= a2) & (col("t") < b2)))
+# per prefix: each alternative also fixes the by columns with equalities
+src.where(((col("session") == "s1") & col("t").between(a1, b1))
+          | ((col("session") == "s2") & col("t").between(a2, b2)))
+```
+
+An `AnyOf` (built by `|`, which already flattens `a | b | c`) is accepted in a restriction when
+every alternative is an AND (`&`) of these terms, and nothing else:
+
+1. **Exactly one lower bound and one upper bound on one column `c`.** The lower bound is
+   `col(c) >= low` or `col(c) > low`, and the upper bound is `col(c) < high` or
+   `col(c) <= high`. `col(c).between(low, high)` is the pair `>=` and `<=`. Every alternative
+   names the same `c`.
+2. **Zero or more equalities `col(p) == v`**, each on a column other than `c`, at most one per
+   column. Every alternative names the same set of columns. That set is the node's `by`, held
+   sorted by name as `in_ranges` holds it.
+
+Each alternative is one row of `in_ranges`: `(*by values, low, high)`.
+
+#### Where the open and closed ends come from
+
+The operators decide the ends: `>=` closes the low end, `>` opens it, `<=` closes the high end
+and `<` opens it. So `(>=, <)` is `"left"`, `(>=, <=)` (and `between`) is `"both"`, `(>, <=)` is
+`"right"`, and `(>, <)` is `"none"`. Every alternative must give the same pair, because the node
+has one `closed`. A mixture is refused, and the message names the kinds found. Nothing is
+converted: an integer `<= b` is not rewritten as `< b + 1`. The caller writes one convention, or
+uses `in_ranges`.
+
+#### `&` and `|`
+
+- `&` inside a restriction is `Condition.combined`, as it is today. `src.where(a & b)`,
+  `src.where(a, b)` and `src.where(a).where(b)` are one restriction. The docs say so beside the
+  `|` form.
+- Python binds `&` tighter than `|`, so `a & b | c & d` is `(a & b) | (c & d)`. The docs still
+  show the parentheses.
+- A `|` beside other requirements is one requirement of the AND. For example,
+  `src.where(w1 | w2, unit=3)` is the `in_ranges` node and the equality `unit == 3`, both
+  required. An equality outside the `|` is not one of its `by` columns. It is a separate
+  requirement, so `(s == "s1") & (w1 | w2)` is not equal to the `in_ranges` node with
+  `by="session"`, though both read the same rows. Equality of conditions is by normal form,
+  not by the rows selected (section 2.3).
+
+#### Where the normal form is made
+
+Normalisation is done in one function of `types/condition.py`, `restriction_form(condition)`.
+`where_condition` calls it, and so does every `where()` (`SpiralDBTableSource`, including its
+`where=` argument, and `PollingSource`). It does every check that needs no table:
+
+- It replaces each accepted `AnyOf` among the top-level requirements with the node
+  `col(c).in_ranges(rows, by=..., closed=...)` would build.
+- It applies the checks of section 2.2 to those rows. An empty alternative is refused as an
+  empty window, for example `(t >= a) & (t < a)`. So is `low > high`. Outside a `|`, a range
+  that selects no row stays a kept contradiction, as today.
+- It runs `check_float_equality` on each `by` value as given, before alternatives are grouped,
+  as for `in_ranges` (section 5).
+
+The check against the table (`check_restriction`) then sees only the node. So every table rule
+of section 5 applies to both spellings identically, with one code path.
+
+A `Condition` outside a restriction is not normalised. `A | B` stays an `AnyOf`, unequal to
+`col(c).in_ranges(...)` as a bare object, and `Filter` takes it unchanged. Its rows, its
+identity and its refusal of `RangeMembership` all stay as they are. Normalising in `__or__`
+itself would hand `Filter` a node it refuses. It would also move the identity of every `Filter`
+built on such a `|` today. That decision is Q7. What is spelling-independent is every condition
+a source holds:
+
+- `source.condition`;
+- the one-restriction-per-source check;
+- `text()` and `to_config()`;
+- `RunSummary.conditions`;
+- the saved `where`.
+
+`where_condition(A | B) == where_condition(col(c).in_ranges(...))` is the statement the tests
+check.
+
+#### One window is a range
+
+When the merged windows come down to one window (with `by=()`), or one window of one prefix,
+the normal form is the plain terms: the `by` equalities, then two bounds on `c`. It is not a
+`RangeMembership`. Cases where this applies:
+
+- `in_ranges([(a, b)], closed="left")`;
+- `(t >= a) & (t < b)`;
+- `w | w`, which `|` already reduces to `w`;
+- `[a, b) | [b, c)`, which merges to `[a, c)`.
+
+In every case, one window is one condition. A `RangeMembership` therefore always holds at least
+two windows.
+
+#### What stays refused
+
+Every other `|` in a restriction is refused, with the existing `Filter the stream instead`
+remedy. The message (`_RESTRICTION_FORMS`) is extended to say which `|` a restriction takes: "an
+or (`|`) of ranges on one column, each alternative one lower and one upper bound on that
+column, optionally with equalities on the same other columns (`col(c).in_ranges(...)` is the
+bulk form)". Each refusal also names what it found:
+
+- alternatives ranging over different columns;
+- an alternative with no range, or with only one bound (`(t < a) | (t >= b)`), or with two
+  bounds on one side;
+- alternatives whose equality columns differ;
+- a membership (`is_in`, `cols(...).is_in`, an `in_ranges` node), a second ranged column, `!=`,
+  `~`, a null test, a two-column comparison or a field path in an alternative;
+- an `|` of equalities only on one column, where the message names `col(c).is_in(...)`;
+- an `|` nested inside an alternative (`(s == "s1") & (w1 | w2)` used as an alternative). Such
+  an alternative is not distributed into its parts in this version (section 8);
+- alternatives that mix `closed` kinds.
 
 ## 2. Semantics
 
@@ -118,6 +242,8 @@ null in `c` or in any `by` column satisfies nothing (as for every restriction).
 ### 2.2 Checked at construction (no table needed)
 
 - `rows` is a nonempty collection of tuples or lists. Each row has `len(by) + 2` values.
+  When the merged windows come down to one window of one prefix, the result is the plain terms
+  (section 1.3, "One window is a range").
 - The `by` values follow `col(c).is_in`'s rules: exactly of a supported type, never `None`, and
   one type per column (or a mix of `int` and `float`).
 - The bounds `low` and `high` are of one type across every row: `int`, `datetime` or `date`
@@ -141,8 +267,8 @@ Merging is exact: the merged node selects exactly the rows the given windows sel
 held form canonical, so:
 
 - equality (`same_node`) compares path, `by` paths, `closed` and the canonical windows. Two
-  spellings of the same union are one condition, whatever the order of the rows and however the
-  windows were split. A node under another `closed` is another node, even if it selects the same
+  spellings of the same union are one condition, whatever the order of the rows, however the
+  windows were split, and whether they were given to `in_ranges` or as a `|` (section 1.3). A node under another `closed` is another node, even if it selects the same
   integers.
 - `text()` shows the merged windows.
 
@@ -182,6 +308,8 @@ Every requirement must hold (the top level stays "all of"):
   with no change of their own. Compact saved forms for very large sets are ITL-2243's question,
   not this one's. One window costs about 100 bytes saved.
 - `repr` goes through `Condition.from_config(...)`, as for every non-equality condition.
+- All of these are of the normal form, so a restriction written with `|` shows, saves and reloads
+  as the `in_ranges` node. A saved job never records which spelling was used.
 
 ## 3. Identity
 
@@ -372,8 +500,9 @@ window-crossing split. The design is the same either way.
 - **Columns.** An unknown column is refused with the list of the table's columns. So is a field
   path (`col("info").field("t")`), as for every restriction, and a column stored as SpiralDB
   entry references.
-- **Other node types.** Unchanged: `|`, `~` of a comparison, `!=`, null tests and two-column
-  comparisons are refused. The message gains `in_ranges`.
+- **Other node types.** Unchanged: `~` of a comparison, `!=`, null tests and two-column
+  comparisons are refused. A `|` is refused unless it has the shape of section 1.3, and the
+  refusals listed there apply. The message gains `in_ranges` and the `|` shape it takes.
 - **A defining `limit`.** It refuses any added condition, as today.
 
 ## 6. Test plan
@@ -424,14 +553,39 @@ tests in `tests/test_types/`.
   (the cap forced low); the key scan applies the exact check when the columns are
   key columns.
 - **`PollingSource.where`** with `in_ranges`: exact, every polled key still recorded.
-- **`Filter`** refuses the node, naming the alternative.
+- **`Filter`** refuses the node, naming the alternative. `Filter` still accepts a general `|`,
+  including an OR of ranges, unchanged: same rows and same identity as on `main`. Its content and
+  pipeline hashes for a `|` of ranges are compared against values computed before the change.
+- **The `|` spelling (section 1.3):**
+  - `where_condition(w1 | w2 | ...)` equals `where_condition(col(c).in_ranges(rows, ...))`,
+    with `by=()` and with one and two `by` columns, under each of the four `closed` kinds. Equal
+    means the same condition, `text()`, `to_config()` and rows. The same holds for
+    `src.where(...).condition` and for a saved job round trip.
+  - Different spellings give one condition:
+    - alternatives in more than one order;
+    - equalities and bounds within an alternative in more than one order;
+    - `between` against `>=` with `<=`;
+    - overlapping alternatives, and alternatives that touch (merged under `"left"`, `"right"`
+      and `"both"`, and not merged under `"none"`);
+    - a repeated alternative.
+  - One window is a range: `w | w`, `[a, b) | [b, c)` and `in_ranges` with one row each equal
+    the plain terms.
+  - Each refused shape listed in 1.3 is refused with its message: different columns, one bound,
+    two bounds on a side, different equality columns, mixed `closed`, a membership in an
+    alternative, an `|` of equalities, a nested `|`, and an empty or reversed alternative.
+  - `&` against separate arguments against chained `where()` give one condition.
+  - A `|` beside another requirement (`where(w1 | w2, unit=3)`) gives the node and the
+    equality.
+  - `PollingSource.where` normalises the same way.
+  - A bare `A | B` outside a restriction stays an `AnyOf`.
 - **Order invariance** (`tests/test_core/test_order_invariance.py`): a restricted source case
   with the rows and the `by` columns permuted.
 
 ## 7. Open questions, each with a recommendation
 
-- **Q1. Spelling and `closed`.** I recommend B, `col(c).in_ranges(rows, by=..., closed=...)`,
-  with `closed` required. Alternative: default `"both"`, consistent with `between`.
+- **Q1. Spelling and `closed`.** Decided (2026-12-14): both spellings, normalised into one node
+  (1.2, 1.3). Following the developer's reading, `in_ranges` keeps `closed` required, and the `|`
+  form takes it from its operators.
 - **Q2. The cap on key ranges sent.** Measured (4.2.1): no per-range cost is visible above the
   noise up to 4,000 ranges, while the transfer falls to the windows' rows. I recommend
   `_MAX_KEY_RANGES = 4_096` (as `_MAX_KEY_POINTS`), with the smallest-gap join past it.
@@ -445,6 +599,20 @@ tests in `tests/test_types/`.
   identity, which is a hash decision of its own.
 - **Q6. Merging at construction.** I recommend it: equality by the rows selected and a smaller
   saved form. The cost is that `text()` shows the merged windows, not the ones given.
+- **Q7. Where `|` is normalised.** I recommend normalising in the restriction only
+  (`restriction_form`, called by `where_condition`; 1.3). Then `Filter` and a bare `A | B` are
+  untouched, and every condition a source holds is spelling-independent. The alternative is to
+  normalise in `Condition.__or__`. That makes `A | B == in_ranges(...)` as bare objects. But
+  `Filter` would then have to accept `RangeMembership`, which is Q5, and the identity of a
+  `Filter` built on such a `|` would move, which needs a list of moved provisional golden values.
+- **Q8. Which columns the equalities may name.** The decision speaks of equalities "on the
+  key-prefix columns". I read that as naming what the form is for, not as a new refusal. The
+  `by` columns may be any columns of a supported type, for both spellings. When they make up a
+  key prefix with `c` next, the windows are planned as key ranges (4.1). Otherwise the read
+  falls back to covering bounds, followed by the exact check (4.1, "anything else"). Rows are
+  exact either way. The alternative is to refuse, in `check_restriction`, `by` columns that are
+  not key columns before `c`. That rule would apply to `in_ranges` too, since the two spellings
+  share one node.
 
 ## 8. Not in this version
 
@@ -453,4 +621,8 @@ tests in `tests/test_types/`.
 - string or float ranges;
 - `Filter` support;
 - an OR of windows in the scan filter;
-- any per-range cost model beyond the cap.
+- any per-range cost model beyond the cap;
+- in the `|` form: an `|` nested inside an alternative (distributing
+  `(s == "s1") & (w1 | w2)`), alternatives with mixed `closed` kinds, one-sided alternatives
+  (`(t < a) | (t >= b)`), and an `|` of `in_ranges` nodes. All of them are refused, not
+  rewritten.
