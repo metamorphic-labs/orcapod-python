@@ -25,7 +25,7 @@ import pyarrow as pa
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-import probe_bounded_reads as base  # noqa: E402
+import probe_bounded_reads as base  # noqa: E402  # pyright: ignore[reportImplicitRelativeImport]  # run as a script beside it
 import spiral as sp  # noqa: E402
 from orcapod.databases.spiraldb_keyed.connector import (  # noqa: E402
     _http_drop_keyed_table,  # pyright: ignore[reportPrivateUsage]
@@ -38,7 +38,7 @@ SPANS = [int(k) for k in os.environ.get("PROBE_SPANS", "1,2,3,4,5,6,8,12").split
 PIECES_PER_SPAN = int(os.environ.get("PROBE_PIECES", "3"))
 
 
-def lit(value: int) -> object:
+def lit(value: int) -> sp.Expression:
     return sp.literal(value, pa.int64())
 
 

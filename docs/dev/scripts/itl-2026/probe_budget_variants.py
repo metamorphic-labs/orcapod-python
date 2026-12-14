@@ -25,12 +25,13 @@ import traceback
 import urllib.parse
 import uuid
 from pathlib import Path
+from typing import Any
 
 import pyarrow as pa
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-import probe_bounded_reads as base  # noqa: E402
+import probe_bounded_reads as base  # noqa: E402  # pyright: ignore[reportImplicitRelativeImport]  # run as a script beside it
 import spiral as sp  # noqa: E402
 from orcapod.databases.spiraldb_keyed.connector import (  # noqa: E402
     _http_drop_keyed_table,  # pyright: ignore[reportPrivateUsage]
@@ -42,11 +43,11 @@ say = base.say
 timed_read = base.timed_read
 
 
-def lit(value: int) -> object:
+def lit(value: int) -> sp.Expression:
     return sp.literal(value, pa.int64())
 
 
-def pieces(table: object, label: str, ranges: list[object], **scan: object) -> None:
+def pieces(table: Any, label: str, ranges: list[sp.KeyRange], **scan: Any) -> None:
     start = time.perf_counter()
     rows = failures = largest = 0
     first_error = None

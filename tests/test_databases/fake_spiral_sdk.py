@@ -92,6 +92,12 @@ RULES = {
     "key-range": "a scan's key range of one full key (both bounds that key, inclusive) "
     "reads at most that row; several ranges read their rows range after range "
     "(spiral-sdk 0.16.74 KeyedTable.scan docstring, read December 2, 2026)",
+    "budget": "a read request has a memory budget of 512 MiB: a scan of the wide "
+    "columns of a keyed table written in many overlapping writes is refused "
+    "('Scandal:BudgetExceeded', an ArrowInvalid from the reader) after some rows; a "
+    "scan of the key columns alone, a filter on key columns and a narrow key range read "
+    "(spiral-sdk 0.16.80, December 13, 2026, ITL-2026; modelled by "
+    "fragment_row_budget)",
     "list": "the documented listing filters a dataset and pages; a page can be empty "
     "(documented, not seen)",
     "table-metadata": "spiral-sdk 0.16.78 (November 26, 2026): get_metadata and "
@@ -116,6 +122,15 @@ _API_URL = "https://api.fake.invalid/"
 
 class SpiralError(Exception):
     """Stands in for ``spiral.SpiralError``."""
+
+
+_BUDGET_REFUSAL = (
+    "External error: Scandal:Internal (message: C Data interface error: Cannot get next "
+    "batch from input stream. Error code: 22. Producer error: External error: "
+    "Scandal:BudgetExceeded (message: the Keyed scan work needs more than the "
+    "request's memory budget of 512 MiB))"
+)
+"""The service's refusal of a read request above its budget (``budget``)."""
 
 
 def _refuse(message: str) -> SpiralError:
@@ -146,6 +161,9 @@ class ScanRecord:
     range_rows: int = 0
     # Whether ``Scan.splits()`` was asked for (ITL-2259).
     splits_asked: bool = False
+    # The scan's fragment rows (``fragment_row_budget``), and whether it was refused.
+    fragment_rows: int = 0
+    refused: bool = False
 
     @property
     def kwargs(self) -> dict[str, Any]:
@@ -163,6 +181,15 @@ schema_scan_log: list[ScanRecord] = []
 # default: one split estimated at the bytes of the rows the key ranges select (the whole
 # snapshot without ranges). An entry ``None`` is a split with no estimate (ITL-2259).
 split_estimates: list[int | None] | None = None
+# The most fragment rows a scan of a value column may merge before SpiralDB refuses it
+# for its request memory budget (``budget``), or ``None`` for no budget. A scan's
+# fragment rows are, for each write the snapshot holds, the keys it wrote that the scan
+# touches: the keys its key ranges select that meet the filter's comparisons on key
+# columns. A key written by three writes counts three times. A scan of key columns
+# only is never refused (ITL-2026).
+fragment_row_budget: int | None = None
+# How many batches a refused scan hands out before the refusal (``budget``).
+refuse_after_batches = 1
 # Rows per batch a scan hands out (the service's batches follow its stored fragments).
 scan_batch_rows = 2
 # Tables per page of the listing.
@@ -635,6 +662,24 @@ class _Store:
         with pa.ipc.open_file(pa.memory_map(str(path))) as reader:
             return reader.read_all()
 
+    def written(self, table_id: str, version: int) -> pa.Table | None:
+        """Return the key columns a write of version ``version`` held, or ``None`` when
+        it was not a write of rows (``fragment_row_budget``)."""
+        path = self.root / table_id / f"w{version}.arrow"
+        if not path.exists():
+            return None
+        with pa.ipc.open_file(pa.memory_map(str(path))) as reader:
+            return reader.read_all()
+
+    def record_written(self, table_id: str, version: int, keys: pa.Table) -> None:
+        """Record the key columns the write of version ``version`` held."""
+        sink = pa.BufferOutputStream()
+        with pa.ipc.new_file(sink, keys.schema) as writer:
+            writer.write_table(keys)
+        _write_whole(
+            self.root / table_id / f"w{version}.arrow", sink.getvalue().to_pybytes()
+        )
+
     def write(self, table_id: str, rows: pa.Table) -> int:
         """Store ``rows`` as a table's next version."""
         with self.serialized():
@@ -1029,10 +1074,18 @@ def _predicate_mask(rows: pa.Table, predicate: FakePredicate) -> pa.BooleanArray
 class FakeReader:
     """Stands in for the reader of ``Scan.to_reader()``; a closed one gives no row."""
 
-    def __init__(self, rows: pa.Table, record: ScanRecord, batch_rows: int) -> None:
-        """Hold the parts it is made of."""
+    def __init__(
+        self,
+        rows: pa.Table,
+        record: ScanRecord,
+        batch_rows: int,
+        refused_after: int | None = None,
+    ) -> None:
+        """Hold the parts it is made of; ``refused_after`` batches before a budget
+        refusal (``budget``), or ``None`` for none."""
         self._batches = iter(rows.to_batches(max_chunksize=batch_rows))
         self._record = record
+        self._refused_after = refused_after
 
     def __iter__(self) -> Iterator[pa.RecordBatch]:
         """Yield the batches until there is none."""
@@ -1050,6 +1103,12 @@ class FakeReader:
         """Return the next batch, or raise ``StopIteration``."""
         if self._record.closed:
             raise SpiralError("the reader is closed")
+        if (
+            self._refused_after is not None
+            and self._record.batches_read >= self._refused_after
+        ):
+            self._record.refused = True
+            raise pa.ArrowInvalid(_BUDGET_REFUSAL)
         batch = next(self._batches)
         self._record.batches_read += 1
         self._record.rows_read += batch.num_rows
@@ -1079,10 +1138,13 @@ class FakeScan:
         record: ScanRecord,
         batch_rows: int,
         ranged_bytes: int = 0,
+        refused: bool = False,
     ) -> None:
-        """Hold the parts it is made of."""
+        """Hold the parts it is made of; ``refused``: whether its reader is refused for
+        the budget (``budget``)."""
         self._rows, self._record, self._batch_rows = rows, record, batch_rows
         self._ranged_bytes = ranged_bytes
+        self._refused = refused
 
     def splits(self) -> list[FakeSplit]:
         """Return the planned splits and their estimates (``split_estimates``)."""
@@ -1103,7 +1165,12 @@ class FakeScan:
             else (count_log if self._record.columns else scan_log)
         )
         log.append(self._record)
-        return FakeReader(self._rows, self._record, self._batch_rows)
+        return FakeReader(
+            self._rows,
+            self._record,
+            self._batch_rows,
+            refuse_after_batches if self._refused else None,
+        )
 
     def to_table(self) -> pa.Table:
         """Return the rows."""
@@ -1164,6 +1231,9 @@ class FakeKeyedTable:
         )
         range_rows = rows.num_rows if ranged is None else ranged.num_rows
         ranged_bytes = rows.nbytes if ranged is None else ranged.nbytes
+        fragments = self._fragment_rows(
+            rows if ranged is None else ranged, columns, filter
+        )
         if filter is not None:
             rows = rows.filter(_predicate_mask(rows, filter))
             if key_ranges is not None:
@@ -1182,11 +1252,39 @@ class FakeKeyedTable:
             limit,
             key_ranges=key_ranges,
             range_rows=range_rows,
+            fragment_rows=fragments,
         )
         size = (
             scan_batch_rows if batch_rows is None else min(batch_rows, scan_batch_rows)
         )
-        return FakeScan(rows, record, size, ranged_bytes)
+        refused = fragment_row_budget is not None and fragments > fragment_row_budget
+        return FakeScan(rows, record, size, ranged_bytes, refused)
+
+    def _fragment_rows(
+        self,
+        touched: pa.Table,
+        columns: list[str] | None,
+        filter: FakePredicate | None,
+    ) -> int:
+        """Count a scan's fragment rows (``fragment_row_budget``): 0 for a scan of key
+        columns only."""
+        keys = list(self.key_columns)
+        if columns is not None and set(columns) <= set(keys):
+            return 0
+        if filter is not None:
+            on_keys = FakePredicate(
+                tuple(term for term in filter.terms if term[0] in keys)
+            )
+            touched = touched.filter(_predicate_mask(touched, on_keys))
+        wanted = set(_physical_keys(touched, keys))
+        count = 0
+        for version in self._store.versions(self.resource_id):
+            if version > self._version:
+                break
+            written = self._store.written(self.resource_id, version)
+            if written is not None:
+                count += sum(key in wanted for key in _physical_keys(written, keys))
+        return count
 
     def append(self, data: pa.Table) -> FakeKeyedTable:
         """Upsert rows and return the new snapshot."""
@@ -1225,7 +1323,11 @@ class FakeWriter:
                 if part.num_rows:
                     rows = _upserted(rows, part, keys)
             if rows is not before:
-                self._store.write(self._table["id"], rows)
+                version = self._store.write(self._table["id"], rows)
+                written = [part.select(keys) for part in self._parts if part.num_rows]
+                self._store.record_written(
+                    self._table["id"], version, pa.concat_tables(written)
+                )
         return _open(self._store, self._table, None)
 
     def abort(self) -> None:
@@ -1499,15 +1601,17 @@ class ExternalProject:
 def install(root: Path | str):
     """Route Orcapod's SpiralDB calls to the fake, with tables stored under ``root``.
 
-    The process's SpiralDB entry cache, its trusted service addresses and its clients by
-    service address start empty and are emptied again at the end, so no test sees
+    The process's SpiralDB entry cache, its trusted service addresses, its clients by
+    service address and its key-planned table marks start empty and are emptied again at the end, so no test sees
     another's entries or store.
     """
     from orcapod.core.sources.spiraldb_entries import clear_entry_cache
     from orcapod.databases.spiraldb_keyed.connector import forget_trusted_services
+    from orcapod.databases.spiraldb_keyed.key_planned import forget_key_planned_tables
 
     clear_entry_cache()
     forget_trusted_services()
+    forget_key_planned_tables()
     try:
         with (
             patch.dict(os.environ, {_ROOT_ENV: str(root)}),
@@ -1529,6 +1633,7 @@ def install(root: Path | str):
     finally:
         clear_entry_cache()
         forget_trusted_services()
+        forget_key_planned_tables()
 
 
 def migrate(

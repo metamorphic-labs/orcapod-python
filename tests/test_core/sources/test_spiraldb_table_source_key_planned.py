@@ -1,0 +1,437 @@
+"""A SpiralDB table that one scan cannot read within SpiralDB's request memory budget is
+read in key-planned pieces (ITL-2026).
+
+The fake models the budget (``fragment_row_budget``): a scan of a value column is
+refused, after handing out some rows, when the keys it touches were written by too
+many overlapping writes; a scan of the key columns alone never is. The table here is
+shaped like the case that needs the fallback: a leading key column with few values (a
+version hash), selective later key columns, and rows written three times over the same
+keys. Synthetic data only.
+"""
+
+from __future__ import annotations
+
+import warnings
+from pathlib import Path
+from typing import Any, cast
+
+import pyarrow as pa
+import pytest
+
+from orcapod.databases import SpiralDBKeyedConnector
+from orcapod.databases.spiraldb_keyed import connector as connector_module
+from orcapod.databases.spiraldb_keyed.key_planned import (
+    forget_key_planned_tables,
+    key_planned_piece_rows,
+    mark_key_planned,
+    piece_bounds,
+)
+from orcapod.errors import SpiralDBKeyPlannedReadError, SpiralDBScanEstimateWarning
+from orcapod.sources import SpiralDBTableSource
+from orcapod.types import col, cols
+from tests.test_databases import fake_spiral_sdk
+
+_PROJECT = "key-planned-sample"
+_HASHES = ("h1", "h2")
+_PROBES = (10, 20, 30, 40)
+_UNITS = (1, 2, 3)
+_KEYS = len(_HASHES) * len(_PROBES) * len(_UNITS)
+_WRITES = 3
+_BUDGET = 20
+"""Each key costs three fragment rows (three writes): a scan of at most six keys reads."""
+
+
+def _rows(generation: int) -> pa.Table:
+    """Return every key's row as the write ``generation`` gives it."""
+    hashes, probes, units = [], [], []
+    for version in _HASHES:
+        for probe in _PROBES:
+            for unit in _UNITS:
+                hashes.append(version)
+                probes.append(probe)
+                units.append(unit)
+    return pa.table(
+        {
+            "version": hashes,
+            "probe": pa.array(probes, pa.int64()),
+            "unit": pa.array(units, pa.int64()),
+            "gen": pa.array([generation] * len(units), pa.int64()),
+            "payload": pa.array(
+                [f"{h}-{p}-{u}-{generation}" for h, p, u in zip(hashes, probes, units)],
+                pa.string(),
+            ),
+        }
+    )
+
+
+@pytest.fixture()
+def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Provide a fake project with ``wide``, written three times over the same keys,
+    and no budget yet."""
+    monkeypatch.setattr(fake_spiral_sdk, "scan_batch_rows", 2)
+    monkeypatch.setattr(connector_module, "_PIECE_RETRY_DELAY_S", 0.0)
+    with fake_spiral_sdk.install(tmp_path / "spiral"):
+        project = fake_spiral_sdk.ExternalProject(_PROJECT)
+        table = project.create_table(
+            "default.wide",
+            key_schema=pa.schema(
+                [("version", pa.string()), ("probe", pa.int64()), ("unit", pa.int64())]
+            ),
+        )
+        for generation in range(_WRITES):
+            table.write(_rows(generation))
+        fake_spiral_sdk.scan_log.clear()
+        fake_spiral_sdk.count_log.clear()
+        yield table
+        fake_spiral_sdk.scan_log.clear()
+        fake_spiral_sdk.count_log.clear()
+
+
+@pytest.fixture()
+def budget(monkeypatch: pytest.MonkeyPatch):
+    """Turn the fake's request memory budget on."""
+    monkeypatch.setattr(fake_spiral_sdk, "fragment_row_budget", _BUDGET)
+
+
+def _source(**kwargs: Any) -> SpiralDBTableSource:
+    kwargs.setdefault("tag_only_columns", True)
+    return SpiralDBTableSource(_PROJECT, "wide", **kwargs)
+
+
+def _keys(table: pa.Table) -> list[tuple[str, int, int]]:
+    return list(
+        zip(
+            cast("list[str]", table["version"].to_pylist()),
+            cast("list[int]", table["probe"].to_pylist()),
+            cast("list[int]", table["unit"].to_pylist()),
+            strict=True,
+        )
+    )
+
+
+def _all_keys() -> list[tuple[str, int, int]]:
+    return [(h, p, u) for h in _HASHES for p in _PROBES for u in _UNITS]
+
+
+def _full_scans() -> list[fake_spiral_sdk.ScanRecord]:
+    """The scans of whole rows (the fake logs scans of chosen columns apart)."""
+    return list(fake_spiral_sdk.scan_log)
+
+
+def _key_scans(columns: tuple[str, ...] = ("version", "probe", "unit")):
+    return [r for r in fake_spiral_sdk.count_log if tuple(r.columns or ()) == columns]
+
+
+class TestATableThatReadsFine:
+    def test_one_scan_and_no_key_scan(self, project):
+        table = _source().as_table()
+
+        assert sorted(_keys(table)) == _all_keys()
+        assert len(_full_scans()) == 1
+        assert _full_scans()[0].key_ranges is None
+        assert _key_scans() == []
+
+    def test_the_table_is_not_marked(self, project):
+        _source().as_table()
+
+        assert key_planned_piece_rows(project.table_id) is None
+
+
+class TestRecoveryOfARefusedRead:
+    def test_the_whole_table_reads_without_repeats_or_losses(self, project, budget):
+        table = _source().as_table()
+
+        assert _keys(table) == _all_keys()
+        assert table["gen"].to_pylist() == [_WRITES - 1] * _KEYS
+        # The single scan handed out rows before SpiralDB refused it.
+        assert _full_scans()[0].refused
+        assert _full_scans()[0].rows_read > 0
+
+    def test_the_refusal_marks_the_table(self, project, budget):
+        _source().as_table()
+
+        # The single scan hands out two rows; a piece of the leading value's other
+        # ten keys hands out two more before its refusal; the eight left are halved.
+        assert key_planned_piece_rows(project.table_id) == 4
+
+    def test_the_rows_come_in_key_order_through_the_connector(self, project, budget):
+        with SpiralDBKeyedConnector(_PROJECT, "default") as connector:
+            batches = list(connector.lookup_table("wide").scan_batches())
+
+        keys = _keys(pa.Table.from_batches(batches))
+        assert keys == _all_keys()
+
+    def test_the_rows_hashes_and_record_ids_equal_one_scan(self, project, budget):
+        refused = _source().as_table(all_info=True)
+        forget_key_planned_tables()
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(fake_spiral_sdk, "fragment_row_budget", None)
+            single = _source().as_table(all_info=True)
+
+        assert refused.equals(single)
+
+    def test_a_restricted_read_equals_one_scan(self, project, budget):
+        restricted = _source().where(col("probe").is_in([20, 40]), gen=_WRITES - 1)
+        refused = restricted.as_table(all_info=True)
+        forget_key_planned_tables()
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(fake_spiral_sdk, "fragment_row_budget", None)
+            single = restricted.as_table(all_info=True)
+
+        assert refused.num_rows == 12
+        assert refused.equals(single)
+
+    @pytest.mark.parametrize("limit", [1, 2, 3, 7, _KEYS, _KEYS + 5])
+    def test_a_limit_counts_the_rows_before_and_after_the_refusal(
+        self, project, budget, limit
+    ):
+        with SpiralDBKeyedConnector(_PROJECT, "default") as connector:
+            batches = list(connector.lookup_table("wide").scan_batches(limit=limit))
+
+        assert _keys(pa.Table.from_batches(batches)) == _all_keys()[:limit]
+
+    def test_a_projection_without_the_key_columns_reads_every_row_once(
+        self, project, budget
+    ):
+        with SpiralDBKeyedConnector(_PROJECT, "default") as connector:
+            batches = list(
+                connector.lookup_table("wide").scan_batches(columns=["payload"])
+            )
+
+        table = pa.Table.from_batches(batches)
+        assert table.schema.names == ["payload"]
+        assert table["payload"].to_pylist() == [
+            f"{h}-{p}-{u}-{_WRITES - 1}" for h, p, u in _all_keys()
+        ]
+        # The single scan's call is that of a table that reads fine.
+        assert fake_spiral_sdk.count_log[0].columns == ["payload"]
+
+
+class TestTheMark:
+    def test_a_second_source_object_skips_the_single_scan(self, project, budget):
+        _source().as_table()
+        fake_spiral_sdk.scan_log.clear()
+        fake_spiral_sdk.count_log.clear()
+
+        table = _source(source_id="another").as_table()
+
+        assert _keys(table) == _all_keys()
+        assert len(_key_scans()) == 1
+        # Every scan of whole rows is a piece: a key range, never refused.
+        assert _full_scans()
+        assert all(r.key_ranges is not None for r in _full_scans())
+        assert not any(r.refused for r in _full_scans())
+        # The piece size learned by the first read: four keys a piece, three pieces
+        # for each leading value's twelve keys.
+        assert sum(r.rows_read for r in _full_scans()) == _KEYS
+        assert len(_full_scans()) == _KEYS // 4
+
+    def test_a_marked_table_reads_without_a_budget_too(self, project):
+        mark_key_planned(project.table_id)
+
+        table = _source().as_table()
+
+        assert _keys(table) == _all_keys()
+        assert len(_key_scans()) == 1
+
+    def test_the_mark_is_in_no_identity_or_config(self, project, budget):
+        before = _source()
+        identity = (
+            before.content_hash(),
+            before.pipeline_hash(),
+            before.source_id,
+            before.to_config(),
+        )
+        before.as_table()
+        after = _source()
+
+        assert key_planned_piece_rows(project.table_id) is not None
+        assert (
+            after.content_hash(),
+            after.pipeline_hash(),
+            after.source_id,
+            after.to_config(),
+        ) == identity
+
+
+class TestRestrictions:
+    def test_a_non_leading_key_column_reads_one_leading_value(self, project, budget):
+        mark_key_planned(project.table_id)
+
+        table = _source().where(probe=30).as_table()
+
+        assert _keys(table) == [(h, 30, u) for h in _HASHES for u in _UNITS]
+        (key_scan,) = _key_scans()
+        assert "probe == 30" in repr(key_scan.filter)
+        # One piece per leading value, each the narrow range of the probe's keys.
+        assert [r.range_rows for r in _full_scans()] == [3, 3]
+
+    def test_a_non_leading_key_column_recovers_from_the_single_scan(
+        self, project, budget, monkeypatch
+    ):
+        # A filter on a key column narrows what the single scan touches: make
+        # every touched key cost more so that it is refused anyway.
+        monkeypatch.setattr(fake_spiral_sdk, "fragment_row_budget", 5)
+
+        table = _source().where(unit=2).as_table()
+
+        assert _keys(table) == [(h, p, 2) for h in _HASHES for p in _PROBES]
+        assert _full_scans()[0].refused
+
+    def test_a_restriction_on_data_columns_only(self, project, budget):
+        table = _source().where(gen=_WRITES - 1).as_table()
+
+        assert _keys(table) == _all_keys()
+        (key_scan,) = _key_scans()
+        assert key_scan.filter is None
+
+    def test_a_data_only_restriction_that_matches_nothing(self, project, budget):
+        table = _source().where(gen=99).as_table()
+
+        assert table.num_rows == 0
+
+    def test_a_tuple_membership_of_key_and_data_columns(self, project, budget):
+        wanted = cols("probe", "gen").is_in([(20, _WRITES - 1), (40, 0)])
+
+        table = _source().where(wanted).as_table()
+
+        assert _keys(table) == [(h, 20, u) for h in _HASHES for u in _UNITS]
+
+    def test_a_leading_key_equality(self, project, budget):
+        table = _source().where(version="h2").as_table()
+
+        assert _keys(table) == [(h, p, u) for h, p, u in _all_keys() if h == "h2"]
+
+    def test_head_of_a_marked_table_stops_its_key_scan_at_the_limit(
+        self, project, budget
+    ):
+        mark_key_planned(project.table_id)
+
+        head = _source().head(2)
+
+        assert len(head.as_table()) == 2
+        (key_scan,) = _key_scans()
+        assert key_scan.limit == 2
+
+
+class TestPieces:
+    def test_pieces_split_at_each_leading_value_and_size(self):
+        leading = pa.array(["a", "a", "a", "b", "b", "c"])
+
+        assert piece_bounds(leading, 0, 6, 2) == [(0, 2), (2, 3), (3, 5), (5, 6)]
+        assert piece_bounds(leading, 1, 6, 10) == [(1, 3), (3, 5), (5, 6)]
+        assert piece_bounds(leading, 6, 6, 10) == []
+
+    def test_a_key_still_refused_alone_raises_naming_it(
+        self, project, budget, monkeypatch
+    ):
+        monkeypatch.setattr(fake_spiral_sdk, "fragment_row_budget", 2)
+        monkeypatch.setattr(fake_spiral_sdk, "refuse_after_batches", 0)
+
+        with pytest.raises(SpiralDBKeyPlannedReadError) as raised:
+            _source().as_table()
+
+        message = str(raised.value)
+        assert "'version': 'h1'" in message and "'probe': 10" in message
+        assert "key-planned-sample/default/wide" in message
+
+    def test_a_failing_piece_is_retried(self, project, budget, monkeypatch):
+        mark_key_planned(project.table_id)
+        failures = _fail_piece_scans(monkeypatch, times=2)
+
+        table = _source().as_table()
+
+        assert _keys(table) == _all_keys()
+        assert failures == [0]
+
+    def test_a_piece_that_keeps_failing_raises_naming_it(
+        self, project, budget, monkeypatch
+    ):
+        mark_key_planned(project.table_id)
+        _fail_piece_scans(monkeypatch, times=100)
+
+        with pytest.raises(SpiralDBKeyPlannedReadError, match="after 3 attempts"):
+            _source().as_table()
+
+    def test_a_failure_after_some_rows_goes_on_after_them(
+        self, project, budget, monkeypatch
+    ):
+        mark_key_planned(project.table_id, 6)
+        original = fake_spiral_sdk.FakeReader.read_next_batch
+        failed: list[bool] = []
+
+        def fail_once(self: fake_spiral_sdk.FakeReader) -> pa.RecordBatch:
+            record = self._record  # pyright: ignore[reportPrivateUsage]
+            if (
+                record.key_ranges is not None
+                and record.batches_read == 1
+                and not failed
+            ):
+                failed.append(True)
+                raise fake_spiral_sdk.SpiralError("status 503")
+            return original(self)
+
+        monkeypatch.setattr(fake_spiral_sdk.FakeReader, "read_next_batch", fail_once)
+
+        table = _source().as_table()
+
+        assert failed
+        assert _keys(table) == _all_keys()
+
+    def test_an_error_preparing_a_batch_is_not_retried(
+        self, project, budget, monkeypatch
+    ):
+        mark_key_planned(project.table_id)
+        calls: list[int] = []
+
+        def broken(*args: Any, **kwargs: Any) -> pa.RecordBatch:
+            calls.append(1)
+            raise ValueError("bad batch")
+
+        monkeypatch.setattr(connector_module._Reading, "prepare", broken)  # pyright: ignore[reportPrivateUsage]
+
+        with pytest.raises(ValueError, match="bad batch"):
+            _source().as_table()
+        assert len(calls) == 1
+
+
+def _fail_piece_scans(monkeypatch: pytest.MonkeyPatch, times: int) -> list[int]:
+    """Make the next ``times`` scans of whole rows over a key range fail; return the
+    number of failures still to come, as a one-item list."""
+    left = [times]
+    original = fake_spiral_sdk.FakeKeyedTable.scan
+
+    def failing(self: Any, columns: Any = None, **kwargs: Any) -> Any:
+        if kwargs.get("key_ranges") is not None and columns is None and left[0] > 0:
+            left[0] -= 1
+            raise fake_spiral_sdk.SpiralError("status 503")
+        return original(self, columns, **kwargs)
+
+    monkeypatch.setattr(fake_spiral_sdk.FakeKeyedTable, "scan", failing)
+    return left
+
+
+class TestNoEstimate:
+    def test_no_splits_is_no_estimate(self, project, monkeypatch):
+        # A keyed table plans no splits (ITL-2311): warn, never read it as 0 bytes.
+        monkeypatch.setattr(fake_spiral_sdk, "split_estimates", [])
+
+        with pytest.warns(SpiralDBScanEstimateWarning, match="no estimate"):
+            table = _source(max_scan_bytes=1).where(gen=_WRITES - 1).as_table()
+
+        assert table.num_rows == _KEYS
+
+    def test_a_marked_table_read_on_data_columns_only_warns(self, project):
+        mark_key_planned(project.table_id)
+
+        with pytest.warns(SpiralDBScanEstimateWarning, match="no estimate"):
+            _source().where(gen=_WRITES - 1).as_table()
+
+    def test_a_marked_table_read_on_a_key_column_does_not_warn(self, project):
+        mark_key_planned(project.table_id)
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", SpiralDBScanEstimateWarning)
+            table = _source().where(probe=20).as_table()
+
+        assert table.num_rows == len(_HASHES) * len(_UNITS)

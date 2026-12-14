@@ -295,8 +295,12 @@ def main() -> None:
                 pairs = list(zip(a_list, b_list, strict=True))
                 ordered = all(pairs[i] < pairs[i + 1] for i in range(len(pairs) - 1))
                 repeated = len(pairs) - len(set(pairs))
-                upserted = keys.filter(pc.equal(keys["a"], UPSERT_A))
-                gens = sorted(set(upserted["gen"].to_pylist()))
+                upserted = keys.filter(
+                    pc.equal(keys["a"], pa.scalar(UPSERT_A, pa.int64()))
+                )
+                gens = sorted(
+                    {int(g) for g in upserted["gen"].to_pylist() if g is not None}
+                )
                 say(
                     f"(d) rows over all items={len(pairs)}, distinct keys="
                     f"{len(set(pairs))}, repeated={repeated}, strictly key ordered "
