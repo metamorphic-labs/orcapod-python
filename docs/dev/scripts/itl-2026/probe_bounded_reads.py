@@ -44,7 +44,7 @@ from orcapod.databases.spiraldb_keyed.connector import (
 )
 from orcapod.databases.spiraldb_keyed.sign_in import require_sign_in
 
-import spiral as sp
+import spiral as sp  # pyright: ignore[reportMissingImports]  # the spiraldb extra, which the lint job does not install
 
 A_VALUES = int(os.environ.get("PROBE_A", "70"))
 B_VALUES = int(os.environ.get("PROBE_B", "40"))

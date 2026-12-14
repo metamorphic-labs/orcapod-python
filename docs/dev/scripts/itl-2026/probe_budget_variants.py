@@ -32,7 +32,7 @@ import pyarrow as pa
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import probe_bounded_reads as base  # noqa: E402  # pyright: ignore[reportImplicitRelativeImport]  # run as a script beside it
-import spiral as sp  # noqa: E402
+import spiral as sp  # noqa: E402  # pyright: ignore[reportMissingImports]  # the spiraldb extra, which the lint job does not install
 from orcapod.databases.spiraldb_keyed.connector import (  # noqa: E402
     _http_drop_keyed_table,  # pyright: ignore[reportPrivateUsage]
     _service_address,  # pyright: ignore[reportPrivateUsage]

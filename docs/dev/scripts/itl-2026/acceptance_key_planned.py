@@ -39,7 +39,7 @@ from collections.abc import Callable
 from typing import Any, cast
 
 import pyarrow as pa
-import spiral as sp
+import spiral as sp  # pyright: ignore[reportMissingImports]  # the spiraldb extra, which the lint job does not install
 
 from orcapod.databases.spiraldb_keyed import connector as connector_module
 from orcapod.databases.spiraldb_keyed.connector import (
