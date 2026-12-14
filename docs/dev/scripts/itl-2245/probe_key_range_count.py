@@ -39,6 +39,7 @@ from collections.abc import Callable
 from typing import Any
 
 import numpy as np
+import numpy.typing as npt
 import pyarrow as pa
 
 from orcapod.databases.spiraldb_keyed.connector import (
@@ -117,7 +118,9 @@ def i_lit(value: int) -> Any:
     return sp.literal(value, pa.int64())
 
 
-def window_mask(t: np.ndarray, spans: list[tuple[int, int]]) -> np.ndarray:
+def window_mask(
+    t: npt.NDArray[np.int64], spans: list[tuple[int, int]]
+) -> npt.NDArray[np.bool_]:
     """Return where ``t`` lies in one of the sorted, disjoint half-open ``spans``."""
     lows = np.array([low for low, _ in spans], dtype=np.int64)
     highs = np.array([high for _, high in spans], dtype=np.int64)
