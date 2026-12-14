@@ -64,3 +64,33 @@ The raw output of each run is in `run<N>-output.txt`.
    above its 512 MiB Arrow staging budget (`Keyed write exceeded the 536870912-byte
    Arrow staging budget`, run 5). So a writer must split such a table into writes of
    at most 512 MiB, and keep their key ranges disjoint.
+
+## Acceptance of the key-planned read (Phase 2)
+
+`acceptance_key_planned.py` builds a table shaped like the case the fallback is for:
+key `(version string, probe int64, unit int64)` with two hash-like `version` values,
+ten probes under each (each probe under one version only), 60 units, and 1 MiB of
+random bytes per row (1,200 rows, 1.2 GiB), in 12 overlapping writes. It reads the table
+with the SDK and through `SpiralDBTableSource`, all at one version.
+
+| Run | Layout | Output |
+|---|---|---|
+| A1 | `PROBE_LAYOUT=probe`: write `w` holds the probes `p % 12 == w` | `acceptance-probe-layout-output.txt` |
+| A2 | `PROBE_LAYOUT=unit`: write `w` holds the units `u % 12 == w` (worst case) | `acceptance-unit-layout-output.txt` (stopped in step 3) |
+
+9. **The key-planned read reads what one scan cannot (A1).** One scan of every column
+   is refused after 31.0 s; the key-only scan takes 1.4 s. The first
+   `SpiralDBTableSource.as_table()` is refused after 660 rows, then goes on in pieces:
+   a piece of 540 keys and one of 270 are refused, pieces of 135 keys read. It returns
+   all 1,200 rows, each once, in key order, with the values of the right write, in
+   81.7 s. A second source object over the marked table reads them in 60.0 s (10
+   pieces, no refusal). The largest batch handed to Orcapod is 62.9 MB.
+   `where(probe=13)` reads its 60 rows in 5.4 s with one scan (a filter on a key
+   column whose rows lie in one write passes, as in finding 5) and in 6.0 s as one
+   key-planned piece on the marked table.
+10. **Each request has a cost of its own (A2).** When every few consecutive keys lie in
+    different writes, SpiralDB refuses any request that touches four or more of them
+    (finding 4): pieces shrink to two or three keys, at about 4 s each, so a full read
+    of 1,200 rows would take about 50 minutes. The read is correct but slow; the
+    remedy is on the write side (finding 8) or a key order whose leading columns group
+    each write's rows.

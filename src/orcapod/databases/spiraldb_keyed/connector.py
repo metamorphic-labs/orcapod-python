@@ -2653,6 +2653,13 @@ class SpiralDBTable:
                             ) from cause
                         size = max(1, min(size, (stop - first) // 2))
                         mark_key_planned(self.table_id, size)
+                        logger.info(
+                            "SpiralDB refused a piece of %d keys of table %s above its "
+                            "request memory budget; reading pieces of %d keys",
+                            stop - first,
+                            qualified,
+                            size,
+                        )
                         pending.extendleft(
                             reversed(piece_bounds(leading, first, stop, size))
                         )
