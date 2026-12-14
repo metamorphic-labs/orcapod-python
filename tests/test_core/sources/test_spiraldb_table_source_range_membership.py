@@ -10,6 +10,7 @@ against the disk-backed pyspiral fake, on synthetic data.
 from __future__ import annotations
 
 import asyncio
+import datetime as dt
 import json
 import random
 from collections.abc import Callable, Iterable
@@ -663,3 +664,70 @@ class TestKeyPlanned:
         assert _keys(restricted.as_table()) == _expected(
             lambda r: (r["session"], r["unit"]) in {("s0", 1), ("s1", 2)}
         )
+
+
+_BASE = dt.datetime(2026, 1, 1, tzinfo=dt.timezone.utc)
+
+
+@pytest.mark.parametrize(
+    ("arrow_type", "values", "windows", "ranged"),
+    [
+        pytest.param(
+            pa.date32(),
+            [dt.date(2026, 1, d) for d in range(1, 11)],
+            [
+                ("a", dt.date(2026, 1, 2), dt.date(2026, 1, 4)),
+                ("a", dt.date(2026, 1, 8), dt.date(2026, 1, 9)),
+            ],
+            True,
+            id="date32",
+        ),
+        *(
+            pytest.param(
+                pa.timestamp(unit, tz="UTC"),
+                [_BASE + dt.timedelta(seconds=s) for s in range(1, 11)],
+                [
+                    (
+                        "a",
+                        _BASE + dt.timedelta(seconds=2),
+                        _BASE + dt.timedelta(seconds=4),
+                    ),
+                    (
+                        "a",
+                        _BASE + dt.timedelta(seconds=8),
+                        _BASE + dt.timedelta(seconds=9),
+                    ),
+                ],
+                unit == "us",
+                id=f"timestamp-{unit}",
+            )
+            for unit in ("us", "ns")
+        ),
+    ],
+)
+@pytest.mark.parametrize("keys", [("s", "t"), ("t", "s")], ids=["s-t", "t-s"])
+def test_temporal_windows(tmp_path, arrow_type, values, windows, ranged, keys):
+    """Dates and microsecond timestamps take key ranges after the prefix; other units
+    (and a ranged column ahead of its prefix) take covering bounds. Rows are exact."""
+    rows = pa.table(
+        {
+            "s": ["a"] * 9 + ["b"],
+            "t": pa.array(values, arrow_type),
+            "v": pa.array(range(10), pa.int64()),
+        }
+    )
+    with fake_spiral_sdk.install(tmp_path / "spiral"):
+        project = fake_spiral_sdk.ExternalProject(_PROJECT)
+        project.create_table(
+            "default.temporal",
+            key_schema=pa.schema([rows.schema.field(k) for k in keys]),
+        ).write(rows)
+        source = SpiralDBTableSource(_PROJECT, "temporal", tag_only_columns=True)
+        got = source.where(col("t").in_ranges(windows, by="s", closed="left"))
+        assert sorted(cast("list[int]", got.as_table()["v"].to_pylist())) == [1, 2, 7]
+        scan = fake_spiral_sdk.scan_log[-1]
+        if ranged and keys == ("s", "t"):
+            assert scan.key_ranges is not None and len(scan.key_ranges) == 2
+        else:
+            assert "t >=" in str(scan.filter) and "t <=" in str(scan.filter)
+        fake_spiral_sdk.scan_log.clear()
