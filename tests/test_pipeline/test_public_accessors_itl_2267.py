@@ -24,6 +24,7 @@ from orcapod.databases import (
 )
 from orcapod.operators import SelectDataColumns
 from orcapod.pipeline import serialization
+from orcapod.side_effects import SideEffectJobNode, SideEffectPod, tap_pod
 from orcapod.sources import CSVSource, DerivedSource, DictSource
 from orcapod.types import CacheMode
 
@@ -535,3 +536,127 @@ def test_a_written_publication_is_validated_from_its_readback() -> None:
 
 def _ignore(document: str) -> None:
     """A validator that accepts every document."""
+
+
+# ------------------------------------------------------- PipelineRepository.read_json
+
+
+def test_read_json_is_what_the_validators_see() -> None:
+    """``read_json`` gives, byte for byte, the document the publish and load
+    validators receive, for the latest version and a named one."""
+    database = InMemoryArrowDatabase()
+    job = _job(database)
+    repository = PipelineRepository(InMemoryArrowDatabase())
+    published: list[str] = []
+    _ = repository.publish(job, NAME, validator=published.append)
+    loaded: list[str] = []
+    _ = repository.load(NAME, database=database, validator=loaded.append)
+    _ = repository.load(
+        NAME, read_only=True, database=database, validator=loaded.append
+    )
+    assert repository.read_json(NAME) == published[0]
+    assert repository.read_json(NAME, 1) == published[0]
+    assert loaded == [published[0], published[0]]
+
+
+def test_read_json_keeps_each_version_and_name_apart() -> None:
+    """Several names and versions: a later publish never changes an earlier text."""
+    repository = PipelineRepository(InMemoryArrowDatabase())
+    other = ("reports", "weekly")
+    first = _job(InMemoryArrowDatabase(), 1)
+    v1 = repository.publish(first, NAME)
+    text_v1 = repository.read_json(NAME)
+    v2 = repository.publish(_job(InMemoryArrowDatabase(), 2), NAME)
+    weekly = repository.publish(_job(InMemoryArrowDatabase(), 3), other)
+    assert (v1.version, v2.version, weekly.version) == (1, 2, 1)
+    assert repository.read_json(NAME, 1) == text_v1 == first.to_json()
+    assert repository.read_json(NAME) == repository.read_json(NAME, 2)
+    assert repository.read_json(NAME, 2) != text_v1
+    assert repository.read_json(other) not in (text_v1, repository.read_json(NAME))
+    assert json.loads(repository.read_json(other))["bindings"]["sources"]
+    assert repository.read_json(other, 1) == repository.read_json(other)
+
+
+def test_read_json_refuses_as_publication_does() -> None:
+    """The same errors as ``publication``: ``KeyError`` and ``ValueError``."""
+    repository = PipelineRepository(InMemoryArrowDatabase())
+    _ = repository.publish(_job(InMemoryArrowDatabase()), NAME)
+    for bad in ((("reports", "missing"), None), (NAME, 2)):
+        with pytest.raises(KeyError):
+            _ = repository.publication(*bad)
+        with pytest.raises(KeyError):
+            _ = repository.read_json(*bad)
+    for bad_version in (0, -1, True, "1"):
+        with pytest.raises(ValueError):
+            _ = repository.publication(NAME, bad_version)  # pyright: ignore[reportArgumentType]
+        with pytest.raises(ValueError):
+            _ = repository.read_json(NAME, bad_version)  # pyright: ignore[reportArgumentType]
+
+
+# ------------------------------------------- SideEffectJobNode.invocation_log_database
+
+DELIVERED: list[int] = []
+
+
+def _deliver(x: int, y: int, ctx: Any) -> None:
+    """A side effect: record the sum."""
+    DELIVERED.append(x + y)
+
+
+def _tap_job(database: InMemoryArrowDatabase | None) -> PipelineJob:
+    """A job with one side-effect node ``tap`` over a two-tag, two-data source."""
+    tap = tap_pod(_deliver)
+    assert isinstance(tap, SideEffectPod)
+    job = PipelineJob(name=("reports", "taps"), database=database)
+    with job:
+        _ = tap.process(_source(1), label="tap")
+    return job
+
+
+def _tables(database: InMemoryArrowDatabase) -> dict[tuple[str, ...], Any]:
+    """Every table of ``database``, by path."""
+    return {
+        path: database.get_all_records(path) for path in database.list_table_paths()
+    }
+
+
+def test_a_side_effect_node_gives_its_invocation_log_database() -> None:
+    """``None`` before databases are attached; the job's view after; read-only."""
+    unattached = _tap_job(None)
+    node = unattached.nodes["tap"]
+    assert isinstance(node, SideEffectJobNode)
+    assert node.invocation_log_database is None
+    database = InMemoryArrowDatabase()
+    job = _tap_job(database)
+    node = job.nodes["tap"]
+    assert isinstance(node, SideEffectJobNode)
+    view = node.invocation_log_database
+    assert isinstance(view, InMemoryArrowDatabase)
+    assert view.base_path == ("reports", "taps")
+    with pytest.raises(AttributeError):
+        node.invocation_log_database = database  # pyright: ignore[reportAttributeAccessIssue]
+    node.attach_databases(None)
+    assert node.invocation_log_database is None
+
+
+def test_a_load_only_run_leaves_the_invocation_log_unchanged() -> None:
+    """A load-only run reads the log and writes nothing to it."""
+    DELIVERED.clear()
+    database = InMemoryArrowDatabase()
+    job = _tap_job(database)
+    _ = job.run()
+    assert sorted(DELIVERED) == [2, 3]
+    node = job.nodes["tap"]
+    assert isinstance(node, SideEffectJobNode)
+    log = node.invocation_log_database
+    assert log is not None
+    before = _tables(database)
+    assert before
+    _ = job.run(load_only=True)
+    assert node.invocation_log_database is log
+    after = _tables(database)
+    assert after.keys() == before.keys()
+    for path, table in before.items():
+        assert after[path] is not None and table is not None
+        assert after[path].equals(table), path
+    assert sorted(DELIVERED) == [2, 3]

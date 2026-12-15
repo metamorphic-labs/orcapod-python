@@ -85,6 +85,41 @@ The developer reviewed the proposal item by item. What is implemented:
 
 Not changed: `RootSource`, `SourceJobNode`, `OperatorJobNode.cache_mode`, `StreamProtocol`.
 
+### Second round (2026-12-15): the downstream requests
+
+The developer decided the downstream library's further requests the same day. Added:
+
+14. **`PipelineRepository.read_json(name, ver=None) -> str`**: the stored JSON document of
+    one publication (the latest when `ver` is `None`), exactly the text `load` rebuilds the
+    job from and its `validator` is given. A later publish never changes an earlier
+    version's text. The same errors as `publication`: `KeyError` (no such name or
+    version), `ValueError` (an invalid name or version), `RuntimeError` (the stored
+    publication cannot be read; `load` now raises the same when the stored document is
+    not text).
+15. **`orcapod.databases.spiraldb_keyed.default_service_address() -> str`**, a module
+    function exported from the package: the normalized address of the SpiralDB service a
+    source or connector with no saved `server.url` override connects to now, normalized as
+    `service_address()` is. It makes (or reuses) the process's spiral-sdk client for that
+    address and reads nothing from the service. It raises what a connector raises there:
+    `SpiralDBSignInError` with no sign-in, `ImportError` with no spiral-sdk.
+16. **`SideEffectJobNode.invocation_log_database -> ArrowDatabaseProtocol | None`**,
+    read-only: the database the node keeps its invocation log (`tdb_v2`) in; in a job the
+    view `job.database.at(*job.name)`; `None` until databases are attached. Named for what
+    it holds, not `pipeline_database` (decision 9 still gives the side-effect node no
+    `pipeline_database`). A load-only run reads it and writes nothing to it.
+
+Declined:
+
+- An error-advice hook (a process-wide way to add advice to Orcapod's errors): a design
+  question, ITL-2324. Callers keep catching the error and calling `add_note`.
+- Accessors on `SpiralDBTable` and `SpiralDBTables`: ITL-2320 (read observers through the
+  connector protocol), as decision 7.
+- `check_schema_table()` returning the listing, and `get_table_names(check=True)`: the
+  listing and the check stay two separate calls.
+
+Confirmed: `check_schema_table()` stays explicit only; Orcapod never calls it itself
+(decision 6's implementation note).
+
 ### Implementation notes for review
 
 - **`check_schema_table()` (decision 6), as implemented.** On a plain connector it reads
@@ -99,8 +134,8 @@ Not changed: `RootSource`, `SourceJobNode`, `OperatorJobNode.cache_mode`, `Strea
   incomplete one, which is the half of the check that needs no listing; the gone-table
   warning needs SpiralDB's listing, which a table open does not read, so it is issued only
   by an explicit `check_schema_table()`. A listing (`get_table_names`) calls neither.
-  **For the developer to confirm**, or to ask that a table open also run the gone-table
-  check (one listing call per connector).
+  Confirmed by the developer on 2026-12-15 (second round, below): the check stays
+  explicit only.
 - **The scan refusal inside the connector.** `SpiralDBTable.scan_batches` (internal) raises
   the connector module's own `ScanBudgetExceededError(ValueError)`;
   `SpiralDBTableSource` raises `SpiralDBScanTooLargeError(str(error), source=self)` in its

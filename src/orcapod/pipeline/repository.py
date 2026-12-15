@@ -397,6 +397,14 @@ def _decoded_publication(
         raise _unreadable_publication(name, version) from exc
 
 
+def _stored_document(name: tuple[str, ...], version: int, row: pa.Table) -> str:
+    """The saved job document of one stored publication row, as stored."""
+    document = row[_SAVED_JOB][0].as_py()
+    if not isinstance(document, str):
+        raise _unreadable_publication(name, version)
+    return document
+
+
 def _unreadable_publication(name: tuple[str, ...], version: object) -> RuntimeError:
     """The refusal of a listed publication whose saved job cannot be read."""
     return RuntimeError(
@@ -958,9 +966,10 @@ class PipelineRepository:
         Raises:
             KeyError: If the name or requested version has no publication.
             ValueError: If the name or version is invalid, or the job cannot be loaded.
+            RuntimeError: If the stored document cannot be read.
         """
         name, ver, row = self._publication_row(name, ver)
-        document = cast(str, row[_SAVED_JOB][0].as_py())
+        document = _stored_document(name, ver, row)
         _validate(validator, document)
         try:
             job = PipelineJob._load_saved_job(
@@ -1012,12 +1021,34 @@ class PipelineRepository:
         name, ver, row = self._publication_row(name, ver)
         return _decoded_publication(name, ver, row)
 
+    def read_json(self, name: str | tuple[str, ...], ver: int | None = None) -> str:
+        """Return the stored JSON document of one publication.
+
+        The text is exactly what ``load`` rebuilds the job from and what its
+        ``validator`` is given (ITL-2267). A later publish never changes the
+        document of an earlier version.
+
+        Args:
+            name: Pipeline name as a string or tuple of name components.
+            ver: Publication to read. Defaults to the latest version.
+
+        Returns:
+            The publication's saved job document, as stored.
+
+        Raises:
+            KeyError: If the name or requested version has no publication.
+            ValueError: If the name or version is invalid.
+            RuntimeError: If the stored publication cannot be read.
+        """
+        name, ver, row = self._publication_row(name, ver)
+        return _stored_document(name, ver, row)
+
     def _saved_publication(
         self, name: str | tuple[str, ...], ver: int | None
     ) -> tuple[tuple[str, ...], int, str]:
         """Return the name, version, and saved job text of a publication."""
         name, ver, row = self._publication_row(name, ver)
-        return name, ver, cast(str, row[_SAVED_JOB][0].as_py())
+        return name, ver, _stored_document(name, ver, row)
 
     def _publication_row(
         self, name: str | tuple[str, ...], ver: int | None

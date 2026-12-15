@@ -26,6 +26,12 @@ or `job.nodes[label]`.
 
 ::: orcapod.core.nodes.SourceJobNode
 
+A side-effect pod applied in a job gives a `SideEffectJobNode`. It is provisional in
+0.4.0, as `SideEffectPod` is: its identity, firing rule and invocation log layout may
+change in a later release.
+
+::: orcapod.side_effects.SideEffectJobNode
+
 ## Provenance of a job's rows
 
 Every job node above (function, operator and source) has these two methods: they trace a

@@ -40,7 +40,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 from typing_extensions import override
 
-from orcapod.databases.spiraldb_keyed import schema_table
+import orcapod.databases.spiraldb_keyed.schema_table as schema_table
 from orcapod.databases.spiraldb_keyed.key_planned import (
     INITIAL_PIECE_ROWS,
     is_budget_refusal,
@@ -726,6 +726,28 @@ def service_address(client: Any) -> str:  # pyright: ignore[reportExplicitAny]  
     client's native handle, as ``_list_keyed_tables`` reads it.
     """
     return str(client._native.api_url)  # pyright: ignore[reportAny]  # no public accessor
+
+
+def default_service_address() -> str:
+    """Return the address of the SpiralDB service a connection without an override reaches.
+
+    That is the service a ``SpiralDBKeyedConnector`` or ``SpiralDBTableSource`` built
+    with no saved ``server.url`` override connects to now, as spiral-sdk configures it
+    from the environment and the saved login. The address is normalized as
+    ``SpiralDBKeyedConnector.service_address()`` normalizes it (scheme and host
+    lower-cased, a default port and a trailing ``/`` dropped), so the two compare
+    equal (ITL-2267). Nothing is read from the service.
+
+    Returns:
+        The normalized service address (an API URL).
+
+    Raises:
+        SpiralDBSignInError: If there is no sign-in (spiral-sdk would have to ask a
+            person to sign in), as a connector raises.
+        ImportError: If spiral-sdk is not installed, or another package provides the
+            ``spiral`` module, as a connector raises.
+    """
+    return normalize_service_address(service_address(_client_for(None).sdk))
 
 
 class TableVersionNotFoundError(LookupError):

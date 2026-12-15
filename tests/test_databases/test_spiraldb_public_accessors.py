@@ -18,7 +18,12 @@ from orcapod.databases import (
     SpiralDBKeyedConnector,
 )
 from orcapod.databases.spiraldb_keyed import connector as connector_module
-from orcapod.errors import TableSchemaError, UnrecordedTableSchemaWarning
+from orcapod.databases.spiraldb_keyed import default_service_address, sign_in
+from orcapod.errors import (
+    SpiralDBSignInError,
+    TableSchemaError,
+    UnrecordedTableSchemaWarning,
+)
 from orcapod.sources import (
     SpiralDBReadTooLargeError,
     SpiralDBScanTooLargeError,
@@ -282,3 +287,66 @@ def test_a_spiral_database_gives_its_connector(project: Any) -> None:
     # Views share the connector.
     assert database.at("a").connector is connector
     assert database.at("a", "b").at("c").connector is connector
+
+
+# ------------------------------------------------------- default_service_address
+
+
+def test_the_default_address_is_where_a_connector_without_override_goes(
+    project: Any,
+) -> None:
+    """The default address equals the connector's and the source's, normalized."""
+    default = default_service_address()
+    assert default == "https://api.fake.invalid"
+    with SpiralDBKeyedConnector(_PROJECT) as connector:
+        assert connector.service_address() == default
+    source = SpiralDBTableSource(_PROJECT, "readings", tag_only_columns=True)
+    assert source.service_address() == default
+
+
+def test_an_override_does_not_change_the_default_address(project: Any) -> None:
+    """A connector with a saved override reaches its own address; the default stays."""
+    overrides = {"server.url": "https://Other.Fake.Invalid:8443/"}
+    with SpiralDBKeyedConnector(_PROJECT, overrides=overrides) as connector:
+        assert connector.service_address() == "https://other.fake.invalid:8443"
+    assert default_service_address() == "https://api.fake.invalid"
+
+
+_SIGN_IN_VARIABLES = (
+    "SPIRAL_TOKEN",
+    "SPIRAL_WORKLOAD_ID",
+    "SPIRAL_CLIENT_ID",
+    "SPIRAL_PRIVATE_KEY",
+    "SPIRAL_CLIENT_SECRET",
+    "SPIRAL_AUTH_FILE",
+    "SPIRAL__DEV",
+    "XDG_CONFIG_HOME",
+)
+
+
+def test_no_sign_in_is_refused_as_a_connector_refuses(
+    project: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With no credential and an empty home, both raise ``SpiralDBSignInError``."""
+    for name in _SIGN_IN_VARIABLES:
+        monkeypatch.delenv(name, raising=False)
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    # The fake skips the sign-in check; put the real one back.
+    monkeypatch.setattr(connector_module, "require_sign_in", sign_in.require_sign_in)
+    with pytest.raises(SpiralDBSignInError):
+        _ = default_service_address()
+    with pytest.raises(SpiralDBSignInError):
+        _ = SpiralDBKeyedConnector(_PROJECT).service_address()
+
+
+def test_no_sdk_is_refused_as_a_connector_refuses(
+    project: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A ``spiral`` module that is not spiral-sdk raises ``ImportError`` in both."""
+    monkeypatch.setattr(connector_module, "sp", object())
+    with pytest.raises(ImportError, match="spiral-sdk"):
+        _ = default_service_address()
+    with pytest.raises(ImportError, match="spiral-sdk"):
+        _ = SpiralDBKeyedConnector(_PROJECT).service_address()
