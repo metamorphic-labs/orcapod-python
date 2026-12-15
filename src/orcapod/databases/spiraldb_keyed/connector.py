@@ -200,6 +200,16 @@ def _add_note_best_effort(exc: BaseException, note: str) -> None:
             raise
 
 
+def _is_budget_refusal(error: BaseException) -> bool:
+    """Return whether ``error`` is SpiralDB's refusal of a read above its request memory
+    budget, during the read or while it plans the scan (``key_planned.is_budget_refusal``).
+
+    Args:
+        error: The error a read raised.
+    """
+    return is_budget_refusal(error, sp.SpiralError)
+
+
 @contextmanager
 def _service_call(
     doing: str,
@@ -224,7 +234,7 @@ def _service_call(
             # A refusal above SpiralDB's request memory budget is a refusal of that
             # read, not a failure of the client: the read goes on in key-planned pieces
             # (ITL-2026), and the client stays shared.
-            if health is not None and not is_budget_refusal(exc):
+            if health is not None and not _is_budget_refusal(exc):
                 health.failed = True
             _add_note_best_effort(exc, f"SpiralDB: could not {doing}")
         raise
@@ -2390,6 +2400,145 @@ class _ReadPlan(NamedTuple):
         return bool(self.local or self.local_memberships or self.checks)
 
 
+_NARROWABLE_KEY_TYPES: tuple[Callable[[pa.DataType], bool], ...] = (
+    pa.types.is_integer,
+    pa.types.is_boolean,
+    pa.types.is_string,
+    pa.types.is_large_string,
+    pa.types.is_binary,
+    pa.types.is_large_binary,
+    pa.types.is_date,
+    pa.types.is_timestamp,
+)
+"""The key column types whose membership values are compared with a piece's keys by
+value (``_narrowed_to_keys``); a membership of any other type is sent whole."""
+
+
+class _Narrowing(NamedTuple):
+    """The memberships of key columns a key-planned read narrows to each piece's keys
+    (``_narrowed_to_keys``), indexed once per read (ITL-2319).
+
+    Each index maps a value, as the key column reads it, to the positions of the
+    membership's items that hold it, so a piece looks up its own keys' values only.
+
+    Attributes:
+        terms: By position in the read's terms, the index of a membership of one key
+            column.
+        tuples: By position in the read's tuple memberships of key columns only, the
+            index of its tuples by their values.
+    """
+
+    terms: dict[int, dict[object, list[int]]]
+    tuples: dict[int, dict[tuple[object, ...], list[int]]]
+
+
+def _narrowable(arrow_type: pa.DataType) -> bool:
+    """Return whether a key column of ``arrow_type`` is compared by value with a piece's
+    keys (``_NARROWABLE_KEY_TYPES``)."""
+    return any(test(arrow_type) for test in _NARROWABLE_KEY_TYPES)
+
+
+def _index(values: Sequence[object]) -> dict[object, list[int]]:
+    """Return the positions of each value of ``values``."""
+    index: dict[object, list[int]] = {}
+    for position, value in enumerate(values):
+        index.setdefault(value, []).append(position)
+    return index
+
+
+def _narrowing(
+    terms: Sequence[_ScanTerm], tuples: Sequence[_ScanTuple], keys: pa.Table
+) -> _Narrowing:
+    """Return the memberships of key columns that each piece narrows, indexed once for
+    the whole read (ITL-2319).
+
+    A value is indexed as the key column reads it: the membership's values are first
+    made an array of the column's type (``_membership_values``), so a piece's keys,
+    read from the same column, find them.
+
+    Args:
+        terms: The read's terms.
+        tuples: The read's tuple memberships.
+        keys: The read's matching keys, one column per key column.
+    """
+    names = set(keys.column_names)
+    by_term: dict[int, dict[object, list[int]]] = {}
+    for position, term in enumerate(terms):
+        if term.operator == "is_in" and term.column in names:
+            arrow_type = keys.schema.field(term.column).type
+            if _narrowable(arrow_type):
+                by_term[position] = _index(
+                    _membership_values(term.values, arrow_type).to_pylist()
+                )
+    by_tuple: dict[int, dict[tuple[object, ...], list[int]]] = {}
+    for position, scan_tuple in enumerate(tuples):
+        if not set(scan_tuple.columns) <= names:
+            continue
+        types = [keys.schema.field(column).type for column in scan_tuple.columns]
+        if not all(_narrowable(arrow_type) for arrow_type in types):
+            continue
+        columns = [
+            _membership_values(
+                tuple(row[index] for row in scan_tuple.rows), arrow_type
+            ).to_pylist()
+            for index, arrow_type in enumerate(types)
+        ]
+        index: dict[tuple[object, ...], list[int]] = {}
+        for row_position, row in enumerate(zip(*columns, strict=True)):
+            index.setdefault(row, []).append(row_position)
+        by_tuple[position] = index
+    return _Narrowing(by_term, by_tuple)
+
+
+def _narrowed_to_keys(
+    terms: Sequence[_ScanTerm],
+    tuples: Sequence[_ScanTuple],
+    narrowing: _Narrowing,
+    keys: pa.Table,
+) -> tuple[list[_ScanTerm], list[_ScanTuple]]:
+    """Return a read's conditions for a key-planned piece: each membership of a key
+    column, and each tuple membership of key columns only, keeps the values the piece's
+    keys hold (ITL-2319).
+
+    Every key of the piece meets every condition on key columns, and a row inside the
+    piece's key range that meets them is one of its keys: so a value no key of the
+    piece holds selects no row of the piece, and the piece reads the same rows. A
+    smaller piece then gives SpiralDB fewer values to plan key ranges from. The piece
+    looks up its own keys' values in the read's indexes (``_narrowing``): its work
+    grows with its keys, not with the memberships.
+
+    Args:
+        terms: The read's terms.
+        tuples: The read's tuple memberships.
+        narrowing: The memberships narrowed, from ``_narrowing``.
+        keys: The piece's keys, one column per key column.
+    """
+    narrowed_terms = list(terms)
+    for position, index in narrowing.terms.items():
+        term = terms[position]
+        held = keys.column(term.column).unique().to_pylist()
+        kept = sorted(p for value in held for p in index.get(value, ()))
+        narrowed_terms[position] = term._replace(
+            values=tuple(term.values[i] for i in kept),
+            literals=tuple(term.literals[i] for i in kept),
+        )
+    narrowed_tuples = list(tuples)
+    for position, index in narrowing.tuples.items():
+        scan_tuple = tuples[position]
+        held = set(
+            zip(
+                *(keys.column(column).to_pylist() for column in scan_tuple.columns),
+                strict=True,
+            )
+        )
+        kept = sorted(p for row in held for p in index.get(row, ()))
+        narrowed_tuples[position] = scan_tuple._replace(
+            rows=tuple(scan_tuple.rows[i] for i in kept),
+            literals=tuple(scan_tuple.literals[i] for i in kept),
+        )
+    return narrowed_terms, narrowed_tuples
+
+
 def _plan_read(
     terms: Sequence[_ScanTerm],
     tuples: Sequence[_ScanTuple],
@@ -2861,7 +3010,8 @@ class SpiralDBTable:
         """Yield prepared Arrow batches from this resolved table in key order.
 
         The read is one scan. When SpiralDB refuses it for its request memory budget
-        (``Scandal:BudgetExceeded``), the table is marked (``key_planned``) and the
+        (``Scandal:BudgetExceeded``), during the read or while it plans the scan
+        (ITL-2319), the table is marked (``key_planned``) and the
         read goes on in key-planned pieces after the last row handed out, at the same
         version (``_read_in_pieces``): no row is repeated or left out. Every later read
         of a marked table in this process takes the key-planned path at once, except a
@@ -2947,20 +3097,33 @@ class SpiralDBTable:
             )
             return
         has_local = plan.has_local
-        with connector._service_call("read", self._table_name):  # pyright: ignore[reportPrivateUsage]  # owns the handle
-            scan = table.scan(
-                plan.scanned,
-                filter=plan.predicate,
-                # The limit counts rows that match every condition.
-                limit=None if has_local else limit,
-                batch_rows=_SCAN_BATCH_ROWS,
-                **(
-                    {"key_ranges": plan.key_ranges}
-                    if plan.key_ranges is not None
-                    else {}
-                ),
-            )
-            splits = scan.splits() if bounded else None
+        # SpiralDB can refuse the scan for its budget while it plans it, before any
+        # batch: spiral-sdk's error from ``table.scan`` itself (ITL-2319). The read
+        # then goes on in key-planned pieces, as after a refusal during the read.
+        refusal: BaseException | None = None
+        scan: Any = None
+        splits: Any = None
+        try:
+            with connector._service_call("read", self._table_name):  # pyright: ignore[reportPrivateUsage]  # owns the handle
+                scan = table.scan(
+                    plan.scanned,
+                    filter=plan.predicate,
+                    # The limit counts rows that match every condition.
+                    limit=None if has_local else limit,
+                    batch_rows=_SCAN_BATCH_ROWS,
+                    **(
+                        {"key_ranges": plan.key_ranges}
+                        if plan.key_ranges is not None
+                        else {}
+                    ),
+                )
+                splits = scan.splits() if bounded else None
+        except Exception as exc:
+            if not _is_budget_refusal(exc):
+                raise
+            refusal = exc
+            # As for a marked table: a refused plan gives no estimate (ITL-2311).
+            splits = []
         if bounded:
             assert max_scan_bytes is not None and where is not None
             try:
@@ -2977,40 +3140,41 @@ class SpiralDBTable:
         delivered = 0
         last_key: list[pa.Scalar[Any]] | None = None
         with_keys = plan.scanned is None or set(key_columns) <= set(plan.scanned)
-        try:
-            with connector._service_call("read", self._table_name):  # pyright: ignore[reportPrivateUsage]  # owns the handle
-                reader = scan.to_reader()
-            left = limit
+        if refusal is None:
             try:
-                while left is None or left > 0:
-                    with connector._service_call("read", self._table_name):  # pyright: ignore[reportPrivateUsage]  # owns the handle
-                        batch = next(reader, None)
-                    if batch is None:
-                        return
-                    batch = plan.reading.prepare(
-                        batch,
-                        memberships=plan.local_memberships,
-                        equalities=plan.local,
-                        tuples=plan.checks,
-                        limit=left if has_local else None,
-                    )
-                    if has_local and left is not None:
-                        left -= batch.num_rows
-                    if batch.num_rows:
-                        delivered += batch.num_rows
-                        if with_keys:
-                            last_key = _last_key(batch, key_columns)
-                    if plan.wanted is not None and plan.wanted != plan.scanned:
-                        batch = batch.select(plan.wanted)
-                    if batch.num_rows or not has_local:
-                        yield batch
-                return
-            finally:
-                reader.close()
-        except Exception as exc:
-            if not is_budget_refusal(exc):
-                raise
-            refusal = exc
+                with connector._service_call("read", self._table_name):  # pyright: ignore[reportPrivateUsage]  # owns the handle
+                    reader = scan.to_reader()
+                left = limit
+                try:
+                    while left is None or left > 0:
+                        with connector._service_call("read", self._table_name):  # pyright: ignore[reportPrivateUsage]  # owns the handle
+                            batch = next(reader, None)
+                        if batch is None:
+                            return
+                        batch = plan.reading.prepare(
+                            batch,
+                            memberships=plan.local_memberships,
+                            equalities=plan.local,
+                            tuples=plan.checks,
+                            limit=left if has_local else None,
+                        )
+                        if has_local and left is not None:
+                            left -= batch.num_rows
+                        if batch.num_rows:
+                            delivered += batch.num_rows
+                            if with_keys:
+                                last_key = _last_key(batch, key_columns)
+                        if plan.wanted is not None and plan.wanted != plan.scanned:
+                            batch = batch.select(plan.wanted)
+                        if batch.num_rows or not has_local:
+                            yield batch
+                    return
+                finally:
+                    reader.close()
+            except Exception as exc:
+                if not _is_budget_refusal(exc):
+                    raise
+                refusal = exc
         # A table whose key takes no key range is never marked: its other reads keep
         # the single scan, and only this refused read fails.
         _require_key_ranges(
@@ -3066,8 +3230,11 @@ class SpiralDBTable:
         condition applied as for one scan. All the scans read the one snapshot
         ``table``.
 
-        A piece SpiralDB refuses for its budget goes on after its last row handed out,
-        halved; the smaller size is kept in the table's mark. Any other failure of a
+        A piece SpiralDB refuses for its budget, during the read or while it plans the
+        scan, goes on after its last row handed out, halved; the smaller size is kept in
+        the table's mark. A piece's memberships of key columns hold only the values its
+        keys hold (``_narrowed_to_keys``), so a smaller piece asks for fewer key values
+        (ITL-2319). Any other failure of a
         piece is retried ``_PIECE_RETRIES`` times, from its last row handed out.
 
         Args:
@@ -3123,6 +3290,7 @@ class SpiralDBTable:
         plan = _plan_read(
             terms, tuples, key_columns, reading, columns, ranges=ranges, ranged=False
         )
+        narrowing = _narrowing(terms, tuples, keys)
         # The keys as SpiralDB stores them, for the pieces' key bounds.
         bounds = [
             keys.column(column).combine_chunks().cast(found.field(column).type)
@@ -3145,10 +3313,25 @@ class SpiralDBTable:
                 pending.extendleft(reversed(rest))
             failures = 0
             while first < stop:
+                # The piece's memberships of key columns hold only the values its
+                # keys hold: a smaller piece sends SpiralDB fewer values to plan key
+                # ranges from (ITL-2319).
+                piece_terms, piece_tuples = _narrowed_to_keys(
+                    terms, tuples, narrowing, keys.slice(first, stop - first)
+                )
+                piece_plan = _plan_read(
+                    piece_terms,
+                    piece_tuples,
+                    key_columns,
+                    reading,
+                    columns,
+                    ranges=ranges,
+                    ranged=False,
+                )
                 try:
                     for batch in self._piece_batches(
                         table,
-                        plan,
+                        piece_plan,
                         bounds,
                         first,
                         stop,
@@ -3179,7 +3362,7 @@ class SpiralDBTable:
                     assert cause is not None
                     if first >= stop:
                         break
-                    if is_budget_refusal(cause):
+                    if _is_budget_refusal(cause):
                         if stop - first == 1:
                             raise SpiralDBKeyPlannedReadError(
                                 f"SpiralDB table {qualified!r}: the read of the one key "
@@ -3225,7 +3408,10 @@ class SpiralDBTable:
         in key order: one scan of the key columns alone (ITL-2026); and the range
         membership whose windows its key ranges carry, if any (ITL-2245).
 
-        A failure other than a budget refusal is retried ``_PIECE_RETRIES`` times.
+        A scan SpiralDB refuses for its budget, while it plans it or during the read, is
+        split by its key ranges: the first half of its ranges, then the second, each
+        one request, in key order (ITL-2319). A failure other than a budget refusal is
+        retried ``_PIECE_RETRIES`` times.
 
         Args:
             table: The SDK's handle of the snapshot read.
@@ -3236,8 +3422,8 @@ class SpiralDBTable:
             limit: Return at most this many keys.
 
         Raises:
-            SpiralDBKeyPlannedReadError: If SpiralDB refuses the scan for its budget,
-                or it keeps failing.
+            SpiralDBKeyPlannedReadError: If SpiralDB refuses for its budget a scan of
+                one key range (or of no key range), or a scan keeps failing.
         """
         key_columns = self.key_columns
         plan = _plan_read(
@@ -3246,71 +3432,111 @@ class SpiralDBTable:
         if plan.key_ranges == []:
             return plan.reading.schema.empty_table(), plan.windowed
         qualified = self._connector._qualified(self._table_name)  # pyright: ignore[reportPrivateUsage]  # owns the handle
-        failures = 0
-        while True:
-            # Each attempt starts empty; a batch is prepared as it arrives, outside the
-            # handling of SDK failures, and the scan stops at the limit.
-            kept: list[pa.RecordBatch] = []
-            count = 0
-            failure: Exception | None = None
-            try:
-                with self._connector._service_call(
-                    "read the keys of", self._table_name
-                ):  # pyright: ignore[reportPrivateUsage]  # owns the handle
-                    reader = table.scan(
-                        plan.scanned,
-                        filter=plan.predicate,
-                        limit=None if plan.has_local else limit,
-                        batch_rows=_SCAN_BATCH_ROWS,
-                        **(
-                            {"key_ranges": plan.key_ranges}
-                            if plan.key_ranges is not None
-                            else {}
-                        ),
-                    ).to_reader()
-            except Exception as exc:
-                failure = exc
-            else:
-                try:
-                    while limit is None or count < limit:
-                        try:
-                            with self._connector._service_call(
-                                "read the keys of", self._table_name
-                            ):  # pyright: ignore[reportPrivateUsage]  # owns the handle
-                                batch = next(reader, None)
-                        except Exception as exc:
-                            failure = exc
-                            break
-                        if batch is None:
-                            break
-                        batch = plan.reading.prepare(
-                            batch,
-                            memberships=plan.local_memberships,
-                            equalities=plan.local,
-                            tuples=plan.checks,
-                            limit=None if limit is None else limit - count,
-                        )
-                        kept.append(batch)
-                        count += batch.num_rows
-                finally:
-                    reader.close()
-            if failure is None:
-                return (
-                    pa.Table.from_batches(kept, schema=plan.reading.schema),
-                    plan.windowed,
+        # Each request's key ranges, in key order: the plan's ranges are disjoint and
+        # in key order, so their halves are too.
+        groups: deque[list[Any] | None] = deque([plan.key_ranges])
+        kept: list[pa.RecordBatch] = []
+        count = 0
+        while groups and (limit is None or count < limit):
+            group = groups.popleft()
+            failures = 0
+            while True:
+                batches, failure = self._key_scan(
+                    table, plan, group, None if limit is None else limit - count
                 )
-            if is_budget_refusal(failure):
-                raise SpiralDBKeyPlannedReadError(
-                    f"SpiralDB table {qualified!r}: even the scan of its key columns "
-                    "needs more than SpiralDB's request memory budget"
-                ) from failure
-            failures += 1
-            if failures > _PIECE_RETRIES:
-                raise SpiralDBKeyPlannedReadError(
-                    f"SpiralDB table {qualified!r}: could not read its key columns "
-                    f"after {failures} attempts"
-                ) from failure
-            time.sleep(_PIECE_RETRY_DELAY_S * failures)
+                if failure is None:
+                    kept.extend(batches)
+                    count += sum(batch.num_rows for batch in batches)
+                    break
+                if _is_budget_refusal(failure):
+                    if group is None or len(group) == 1:
+                        raise SpiralDBKeyPlannedReadError(
+                            f"SpiralDB table {qualified!r}: even the scan of its key "
+                            "columns needs more than SpiralDB's request memory budget"
+                            + ("" if group is None else ", for a single key range")
+                        ) from failure
+                    middle = len(group) // 2
+                    logger.info(
+                        "SpiralDB refused a scan of %d key ranges of the key columns "
+                        "of table %s above its request memory budget; reading %d and "
+                        "%d key ranges",
+                        len(group),
+                        qualified,
+                        middle,
+                        len(group) - middle,
+                    )
+                    groups.extendleft([group[middle:], group[:middle]])
+                    break
+                failures += 1
+                if failures > _PIECE_RETRIES:
+                    raise SpiralDBKeyPlannedReadError(
+                        f"SpiralDB table {qualified!r}: could not read its key columns "
+                        f"after {failures} attempts"
+                    ) from failure
+                time.sleep(_PIECE_RETRY_DELAY_S * failures)
+        return (
+            pa.Table.from_batches(kept, schema=plan.reading.schema),
+            plan.windowed,
+        )
+
+    def _key_scan(
+        self,
+        table: Any,
+        plan: _ReadPlan,
+        key_ranges: list[Any] | None,
+        limit: int | None,
+    ) -> tuple[list[pa.RecordBatch], Exception | None]:
+        """Scan the key columns once over ``key_ranges`` (ITL-2026, ITL-2319).
+
+        A batch is prepared as it arrives, outside the handling of SDK failures, and the
+        scan stops at the limit.
+
+        Args:
+            table: The SDK's handle of the snapshot read.
+            plan: The key scan's plan (``_plan_read`` of the key columns).
+            key_ranges: The request's key ranges, or ``None`` for none.
+            limit: Return at most this many keys.
+
+        Returns:
+            The prepared batches and ``None``, or the SDK's failure (the batches then
+            are to be read again).
+        """
+        kept: list[pa.RecordBatch] = []
+        count = 0
+        try:
+            with self._connector._service_call("read the keys of", self._table_name):  # pyright: ignore[reportPrivateUsage]  # owns the handle
+                reader = table.scan(
+                    plan.scanned,
+                    filter=plan.predicate,
+                    limit=None if plan.has_local else limit,
+                    batch_rows=_SCAN_BATCH_ROWS,
+                    **({"key_ranges": key_ranges} if key_ranges is not None else {}),
+                ).to_reader()
+        except Exception as exc:
+            return [], exc
+        try:
+            while limit is None or count < limit:
+                try:
+                    with self._connector._service_call(
+                        "read the keys of", self._table_name
+                    ):  # pyright: ignore[reportPrivateUsage]  # owns the handle
+                        batch = next(reader, None)
+                except Exception as exc:
+                    return [], exc
+                if batch is None:
+                    break
+                batch = plan.reading.prepare(
+                    batch,
+                    memberships=plan.local_memberships,
+                    equalities=plan.local,
+                    tuples=plan.checks,
+                    limit=None if limit is None else limit - count,
+                )
+                kept.append(batch)
+                count += batch.num_rows
+        finally:
+            reader.close()
+        return kept, None
 
     def _piece_batches(
         self,

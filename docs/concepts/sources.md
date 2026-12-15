@@ -1167,20 +1167,25 @@ print(Condition.of(day=day, started=started, recorded=recorded))
   memory budget (512 MiB). A keyed table written in many writes over overlapping keys
   can need more than that for one scan of its wide columns, even when the table is
   smaller: SpiralDB then refuses the read (`Scandal:BudgetExceeded`), often after handing
-  out some rows. A scan of the key columns alone, and a scan of a few keys' full rows,
-  stay far below the budget. So every read is one scan first, as before; when SpiralDB
+  out some rows, or before any row, while it plans a scan of many key ranges. A scan of
+  the key columns alone, and a scan of a few keys' full rows, stay far below the
+  budget. So every read is one scan first, as before; when SpiralDB
   refuses it for its budget, the source switches to a *key-planned read*:
     1. One scan of the key columns, with the conditions of the restriction on key
        columns applied by SpiralDB (all keys for a restriction on data columns only).
+       When SpiralDB refuses it, its key ranges are read in two halves, each halved
+       again when refused, down to one key range a request.
     2. The matching keys, in key order, are split into pieces: each piece holds keys of
        one value of the leading key column, at most a piece size (1,024 keys at first).
     3. Each piece's full rows are read by one scan of its key range, with the whole
-       restriction applied, data columns included. A restriction on a later key column
+       restriction applied, data columns included; a membership of key columns keeps
+       only the values the piece's keys hold, so a smaller piece asks SpiralDB for
+       fewer key values. A restriction on a later key column
        whose rows share one leading value is one narrow key range.
   The refused read goes on after its last row, at the same table version, so no row
   is repeated or left out. A piece SpiralDB refuses goes on after its last row,
   halved; another failure of a piece is retried twice. When one key alone is still
-  refused, or a piece keeps failing, the read raises `SpiralDBKeyPlannedReadError`
+  refused, the key scan is refused for one key range, or a piece keeps failing, the read raises `SpiralDBKeyPlannedReadError`
   naming the table and the key or the piece: a read never ends incomplete as if it
   were complete. After a refusal the table is marked in memory, by its SpiralDB table
   id, with the piece size that read: every later read of that table in the same

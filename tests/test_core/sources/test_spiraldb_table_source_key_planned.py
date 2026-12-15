@@ -11,6 +11,7 @@ keys. Synthetic data only.
 
 from __future__ import annotations
 
+import asyncio
 import warnings
 from pathlib import Path
 from typing import Any, cast
@@ -568,11 +569,16 @@ class TestSecondReviewFindings:
             assert health.failed is True
 
     def test_an_unprintable_error_is_not_a_refusal(self):
-        class Unprintable(Exception):
+        class Unprintable(fake_spiral_sdk.SpiralError):
             def __str__(self) -> str:
                 raise RuntimeError("cannot print")
 
-        assert key_planned_module.is_budget_refusal(Unprintable()) is False
+        assert (
+            key_planned_module.is_budget_refusal(
+                Unprintable(), fake_spiral_sdk.SpiralError
+            )
+            is False
+        )
 
     def test_a_forked_child_starts_unmarked_under_a_new_lock(self, project):
         mark_key_planned(project.table_id)
@@ -647,3 +653,398 @@ class TestTheFakeBudget:
 
         with pytest.raises(pa.ArrowInvalid, match="BudgetExceeded"):
             list(snapshot.scan(filter=nothing).to_reader())
+
+
+# ----------------------------------------------------------------------------- ITL-2319
+
+_IN_READ_REFUSAL = fake_spiral_sdk._BUDGET_REFUSAL  # pyright: ignore[reportPrivateUsage]  # the service's text
+_PLANNING_REFUSAL = fake_spiral_sdk._PLANNING_REFUSAL  # pyright: ignore[reportPrivateUsage]  # the service's text
+_QUOTING_CAST_ERROR = (
+    "Failed to parse string: 'Scandal:BudgetExceeded (message: the Keyed scan work "
+    "needs more than the request's memory budget of 536870912)' as a scalar of type "
+    "int64"
+)
+"""A cast error on a string value that holds the refusal's text: not a refusal."""
+
+
+def _is_refusal(error: BaseException) -> bool:
+    """``is_budget_refusal`` with the fake SDK's error class."""
+    return key_planned_module.is_budget_refusal(error, fake_spiral_sdk.SpiralError)
+
+
+def _raised_from(error: BaseException, cause: BaseException) -> BaseException:
+    """Return ``error`` raised from ``cause``."""
+    try:
+        raise error from cause
+    except BaseException as raised:  # noqa: BLE001  # the test builds the chain
+        return raised
+
+
+def _pairs(source: SpiralDBTableSource) -> list[tuple[dict[str, Any], dict[str, Any]]]:
+    """Every ``(tag, data)`` pair ``source`` reads (sync), as dicts."""
+    return [(tag.as_dict(), data.as_dict()) for tag, data in source.iter_data()]
+
+
+def _async_pairs(
+    source: SpiralDBTableSource,
+) -> list[tuple[dict[str, Any], dict[str, Any]]]:
+    """Every ``(tag, data)`` pair ``source`` reads (async), as dicts."""
+
+    async def collect() -> list[tuple[dict[str, Any], dict[str, Any]]]:
+        return [
+            (tag.as_dict(), data.as_dict())
+            async for tag, data in source.async_iter_data()
+        ]
+
+    return asyncio.run(collect())
+
+
+def _single_scan_table(source: SpiralDBTableSource) -> pa.Table:
+    """``source``'s rows as one scan with no budget gives them."""
+    forget_key_planned_tables()
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(fake_spiral_sdk, "fragment_row_budget", None)
+        patch.setattr(fake_spiral_sdk, "key_range_budget", None)
+        return source.as_table(all_info=True)
+
+
+class TestTheRefusalShapes:
+    """Only SpiralDB's refusal as the service sends it is a refusal (ITL-2319)."""
+
+    def test_the_nested_refusal_during_a_read(self):
+        assert _is_refusal(pa.ArrowInvalid(_IN_READ_REFUSAL))
+
+    def test_a_flat_refusal_during_a_read(self):
+        assert _is_refusal(
+            pa.ArrowInvalid(
+                "External error: Scandal:BudgetExceeded (message: over the budget)"
+            )
+        )
+
+    def test_the_refusal_at_planning(self):
+        assert _is_refusal(fake_spiral_sdk.SpiralError(_PLANNING_REFUSAL))
+
+    @pytest.mark.parametrize(
+        "refusal",
+        [
+            pa.ArrowInvalid(_IN_READ_REFUSAL),
+            fake_spiral_sdk.SpiralError(_PLANNING_REFUSAL),
+        ],
+        ids=["in-read", "planning"],
+    )
+    def test_a_refusal_an_error_was_raised_from(self, refusal: BaseException):
+        assert _is_refusal(_raised_from(RuntimeError("wrapped"), refusal))
+
+    @pytest.mark.parametrize(
+        "error",
+        [
+            pa.ArrowInvalid(_QUOTING_CAST_ERROR),
+            # The envelope without the prefix of a read's refusal.
+            pa.ArrowInvalid(_PLANNING_REFUSAL),
+            # The word without the envelope.
+            fake_spiral_sdk.SpiralError("BudgetExceeded"),
+            fake_spiral_sdk.SpiralError("Scandal:BudgetExceeded"),
+            # The whole text, in an error of another kind.
+            ValueError(_IN_READ_REFUSAL),
+            RuntimeError(_PLANNING_REFUSAL),
+            pa.ArrowTypeError(_IN_READ_REFUSAL),
+        ],
+        ids=[
+            "cast-error-quoting-it",
+            "arrow-without-prefix",
+            "sdk-word-only",
+            "sdk-marker-without-message",
+            "value-error",
+            "runtime-error",
+            "arrow-type-error",
+        ],
+    )
+    def test_an_error_quoting_the_text_is_not_a_refusal(self, error: BaseException):
+        assert not _is_refusal(error)
+        assert not _is_refusal(_raised_from(RuntimeError("wrapped"), error))
+
+
+class TestAnErrorQuotingTheRefusal:
+    """An error whose text quotes the refusal is raised unchanged (ITL-2319)."""
+
+    def test_a_cast_error_during_the_read_is_raised_unchanged(
+        self, project, monkeypatch
+    ):
+        error = pa.ArrowInvalid(_QUOTING_CAST_ERROR)
+
+        def broken(self: fake_spiral_sdk.FakeReader) -> pa.RecordBatch:
+            """Fail every read of whole rows with the cast error."""
+            raise error
+
+        monkeypatch.setattr(fake_spiral_sdk.FakeReader, "read_next_batch", broken)
+
+        with pytest.raises(pa.ArrowInvalid) as raised:
+            _source().as_table()
+
+        assert raised.value is error
+        assert key_planned_piece_rows(project.table_id) is None
+        assert _key_scans() == []
+        assert len(_full_scans()) == 1
+
+    def test_an_sdk_error_at_planning_without_the_envelope_is_raised_unchanged(
+        self, project, monkeypatch
+    ):
+        error = fake_spiral_sdk.SpiralError("BudgetExceeded, but not as SpiralDB says")
+        original = fake_spiral_sdk.FakeKeyedTable.scan
+
+        def refusing(self: Any, columns: Any = None, **kwargs: Any) -> Any:
+            """Fail the planning of every scan of whole rows."""
+            if columns is None:
+                raise error
+            return original(self, columns, **kwargs)
+
+        monkeypatch.setattr(fake_spiral_sdk.FakeKeyedTable, "scan", refusing)
+
+        with pytest.raises(fake_spiral_sdk.SpiralError) as raised:
+            _source().as_table()
+
+        assert raised.value is error
+        assert key_planned_piece_rows(project.table_id) is None
+        assert _key_scans() == []
+
+
+_PAIRS = [(h, p) for h in _HASHES for p in _PROBES]
+
+
+def _planned(record: fake_spiral_sdk.ScanRecord) -> int:
+    """The key ranges the fake plans for a scan (``planning-budget``)."""
+    return fake_spiral_sdk._planned_key_ranges(  # pyright: ignore[reportPrivateUsage]  # the fake's own model
+        record.key_ranges, record.filter, ("version", "probe", "unit")
+    )
+
+
+class TestARefusalAtPlanning:
+    """SpiralDB refuses a scan that plans too many key ranges before any batch
+    (``key_range_budget``); the read goes on in key-planned pieces with fewer key
+    ranges per request (ITL-2319)."""
+
+    @pytest.fixture()
+    def ranges(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """At most three key ranges a scan."""
+        monkeypatch.setattr(fake_spiral_sdk, "key_range_budget", 3)
+
+    @staticmethod
+    def _restricted() -> SpiralDBTableSource:
+        """Every (version, probe) pair and two units: 16 keys over 16 key ranges; a
+        piece's filter compares the probes of its keys."""
+        return _source().where(
+            cols("version", "probe").is_in(_PAIRS), col("unit").is_in([1, 3])
+        )
+
+    def test_the_read_finishes_with_the_rows_of_one_scan(self, project, ranges):
+        source = self._restricted()
+
+        table = source.as_table(all_info=True)
+
+        assert key_planned_piece_rows(project.table_id) is not None
+        assert fake_spiral_sdk.planning_refusals
+        assert table.num_rows == 16
+        assert table.equals(_single_scan_table(self._restricted()))
+
+    def test_the_rows_come_in_key_order(self, project, ranges):
+        table = self._restricted().as_table()
+
+        assert _keys(table) == [(h, p, u) for h, p, u in _all_keys() if u in (1, 3)]
+
+    def test_the_async_read_gives_the_rows_of_the_sync_read(self, project, ranges):
+        expected = _pairs(self._restricted())
+        forget_key_planned_tables()
+        fake_spiral_sdk.planning_refusals.clear()
+
+        pairs = _async_pairs(self._restricted())
+
+        assert pairs == expected
+        assert len(pairs) == 16
+        assert fake_spiral_sdk.planning_refusals
+
+    def test_no_request_plans_more_key_ranges_than_the_budget(self, project, ranges):
+        self._restricted().as_table()
+
+        # The scans that read: the key scans split into groups of at most three
+        # key ranges, and each piece's filter compares at most three values of one
+        # key column: only the probes its keys hold.
+        records = [*_key_scans(), *_full_scans()]
+        assert records
+        assert all(_planned(record) <= 3 for record in records)
+
+    def test_the_membership_values_given_in_another_order_read_the_same_rows(
+        self, project, ranges
+    ):
+        expected = self._restricted().as_table(all_info=True)
+        forget_key_planned_tables()
+
+        reordered = _source().where(
+            col("unit").is_in([3, 1]),
+            cols("probe", "version").is_in([(p, h) for h, p in reversed(_PAIRS)]),
+        )
+
+        assert reordered.as_table(all_info=True).equals(expected)
+
+    def test_a_tuple_membership_of_key_columns(self, project, ranges):
+        wanted = [("h1", 10, 1), ("h1", 30, 2), ("h2", 20, 3), ("h2", 40, 1)]
+        source = _source().where(cols("version", "probe", "unit").is_in(wanted))
+
+        table = source.as_table(all_info=True)
+
+        assert sorted(_keys(table)) == sorted(wanted)
+        assert table.equals(
+            _single_scan_table(
+                _source().where(cols("version", "probe", "unit").is_in(wanted))
+            )
+        )
+
+    def test_a_tuple_membership_given_in_another_order(self, project, ranges):
+        wanted = [("h1", 10, 1), ("h1", 30, 2), ("h2", 20, 3), ("h2", 40, 1)]
+        expected = _source().where(cols("version", "probe", "unit").is_in(wanted))
+        expected_table = expected.as_table(all_info=True)
+        forget_key_planned_tables()
+
+        reordered = _source().where(
+            cols("unit", "version", "probe").is_in(
+                [(u, h, p) for h, p, u in reversed(wanted)]
+            )
+        )
+
+        assert reordered.as_table(all_info=True).equals(expected_table)
+
+    def test_with_a_refusal_during_the_read_too(self, project, budget, ranges):
+        table = self._restricted().as_table(all_info=True)
+
+        assert table.equals(_single_scan_table(self._restricted()))
+
+    def test_a_piece_refused_at_planning_alone_raises_naming_its_key(
+        self, project, monkeypatch
+    ):
+        original = fake_spiral_sdk.FakeKeyedTable.scan
+
+        def refusing(self: Any, columns: Any = None, **kwargs: Any) -> Any:
+            """Refuse the planning of every scan of whole rows; read key scans."""
+            if columns is None:
+                raise fake_spiral_sdk.SpiralError(_PLANNING_REFUSAL)
+            return original(self, columns, **kwargs)
+
+        monkeypatch.setattr(fake_spiral_sdk.FakeKeyedTable, "scan", refusing)
+
+        with pytest.raises(SpiralDBKeyPlannedReadError) as raised:
+            _source().as_table()
+
+        message = str(raised.value)
+        assert "the read of the one key" in message
+        assert "'version': 'h1'" in message and "'probe': 10" in message
+        assert "Rewriting the table" in message
+        assert isinstance(raised.value.__cause__, fake_spiral_sdk.SpiralError)
+
+    def test_a_key_scan_refused_for_one_key_range_raises(self, project, monkeypatch):
+        monkeypatch.setattr(fake_spiral_sdk, "key_range_budget", 0)
+
+        with pytest.raises(
+            SpiralDBKeyPlannedReadError, match="for a single key range"
+        ) as raised:
+            _source().where(col("version").is_in(["h1", "h2"]), probe=10).as_table()
+
+        assert isinstance(raised.value.__cause__, fake_spiral_sdk.SpiralError)
+        # Two key ranges, then one: never looped.
+        assert fake_spiral_sdk.planning_refusals == [2, 2, 1]
+
+    def test_a_key_scan_of_no_key_range_refused_raises(self, project, monkeypatch):
+        monkeypatch.setattr(fake_spiral_sdk, "key_range_budget", 0)
+
+        with pytest.raises(
+            SpiralDBKeyPlannedReadError, match="even the scan of its key columns"
+        ):
+            _source().as_table()
+
+        assert fake_spiral_sdk.planning_refusals == [1, 1]
+
+    def test_a_refused_key_scan_is_split_in_key_order(self, project, monkeypatch):
+        monkeypatch.setattr(fake_spiral_sdk, "key_range_budget", 3)
+        mark_key_planned(project.table_id)
+
+        table = self._restricted().as_table()
+
+        assert _keys(table) == [(h, p, u) for h, p, u in _all_keys() if u in (1, 3)]
+        # 16 ranges refused, then 8, then 4, each first half first; groups of 2 read.
+        assert fake_spiral_sdk.planning_refusals[:3] == [16, 8, 4]
+        groups = [len(r.key_ranges or ()) for r in _key_scans()]
+        assert groups == [2] * 8
+
+    def test_a_connector_read_with_a_limit(self, project, ranges):
+        where = self._restricted().condition
+        with SpiralDBKeyedConnector(_PROJECT, "default") as connector:
+            batches = list(
+                connector.lookup_table("wide").scan_batches(where=where, limit=5)
+            )
+
+        assert (
+            _keys(pa.Table.from_batches(batches))
+            == [(h, p, u) for h, p, u in _all_keys() if u in (1, 3)][:5]
+        )
+
+
+class TestNarrowingCost:
+    """A key-planned read builds each membership's values once, whatever the number of
+    its pieces (ITL-2319, review: the narrowing rescanned every membership per piece)."""
+
+    @staticmethod
+    def _built(monkeypatch: pytest.MonkeyPatch, project: Any, piece_rows: int) -> int:
+        """Return how many arrays of the whole tuple membership (all its pairs) one
+        marked read builds; a piece builds only its own, narrowed values."""
+        forget_key_planned_tables()
+        mark_key_planned(project.table_id, piece_rows)
+        original = connector_module._membership_values  # pyright: ignore[reportPrivateUsage]  # the test is about it
+        calls: list[int] = []
+
+        def counting(values: tuple[object, ...], arrow_type: pa.DataType) -> Any:
+            calls.append(len(values))
+            return original(values, arrow_type)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(connector_module, "_membership_values", counting)
+            table = (
+                _source()
+                .where(
+                    cols("version", "probe").is_in(_PAIRS),
+                    col("unit").is_in([3, 1]),
+                )
+                .as_table()
+            )
+        assert _keys(table) == [(h, p, u) for h, p, u in _all_keys() if u in (1, 3)]
+        return sum(count == len(_PAIRS) for count in calls)
+
+    def test_the_arrays_built_do_not_grow_with_the_pieces(self, project, monkeypatch):
+        one_piece_per_leading_value = self._built(monkeypatch, project, 1_024)
+        one_piece_per_key = self._built(monkeypatch, project, 1)
+
+        assert one_piece_per_key == one_piece_per_leading_value
+        # Built for the read, once per column of the tuple membership; never per piece.
+        assert one_piece_per_key <= 2 * len(("version", "probe"))
+
+    def test_a_piece_looks_up_its_own_keys_only(self, project, monkeypatch):
+        # A membership of 2,002 units, of which the table holds two: each piece of one
+        # key looks up its one unit, never the membership's other values.
+        mark_key_planned(project.table_id, 1)
+        original = connector_module._index  # pyright: ignore[reportPrivateUsage]  # the test is about it
+        lookups: list[int] = []
+
+        class Counting(dict[object, list[int]]):
+            def get(self, key: object, default: Any = None) -> Any:
+                lookups.append(cast("int", key))
+                return super().get(key, default)
+
+        monkeypatch.setattr(
+            connector_module,
+            "_index",
+            lambda values: Counting(original(values)),
+        )
+        units = [1, 3, *range(100, 2_100)]
+
+        table = _source().where(col("unit").is_in(units)).as_table()
+
+        assert _keys(table) == [(h, p, u) for h, p, u in _all_keys() if u in (1, 3)]
+        # One lookup per piece: the unit of its one key.
+        assert sorted(lookups) == sorted(u for _, _, u in _keys(table))
