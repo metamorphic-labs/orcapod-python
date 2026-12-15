@@ -12,6 +12,7 @@ Uses the sign-in spiral-sdk finds in the environment. Writes only to the project
 
 from __future__ import annotations
 
+import importlib
 import sys
 import urllib.parse
 import uuid
@@ -32,7 +33,9 @@ from orcapod.sources import SpiralDBTableSource
 
 def main(project: str) -> None:
     """Run the check against ``project``."""
-    import spiral as sp
+    # Not a static import: the spiraldb extra is optional, and the type check runs
+    # without it.
+    sp = importlib.import_module("spiral")
 
     warnings.filterwarnings("ignore", "Keyed tables are deprecated")
     dataset = f"itl_2325_{uuid.uuid4().hex[:12]}"
