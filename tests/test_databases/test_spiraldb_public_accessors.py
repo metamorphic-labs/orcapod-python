@@ -333,20 +333,24 @@ def test_no_sign_in_is_refused_as_a_connector_refuses(
     home = tmp_path / "home"
     home.mkdir()
     monkeypatch.setenv("HOME", str(home))
-    # The fake skips the sign-in check; put the real one back.
-    monkeypatch.setattr(connector_module, "require_sign_in", sign_in.require_sign_in)
-    with pytest.raises(SpiralDBSignInError):
-        _ = default_service_address()
-    with pytest.raises(SpiralDBSignInError):
-        _ = SpiralDBKeyedConnector(_PROJECT).service_address()
+    # The fake skips the sign-in check; put the real one back, undone before the
+    # fake is removed so its own patch is what the fake's removal restores.
+    with monkeypatch.context() as patched:
+        patched.setattr(connector_module, "require_sign_in", sign_in.require_sign_in)
+        with pytest.raises(SpiralDBSignInError):
+            _ = default_service_address()
+        with pytest.raises(SpiralDBSignInError):
+            _ = SpiralDBKeyedConnector(_PROJECT).service_address()
 
 
 def test_no_sdk_is_refused_as_a_connector_refuses(
     project: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A ``spiral`` module that is not spiral-sdk raises ``ImportError`` in both."""
-    monkeypatch.setattr(connector_module, "sp", object())
-    with pytest.raises(ImportError, match="spiral-sdk"):
-        _ = default_service_address()
-    with pytest.raises(ImportError, match="spiral-sdk"):
-        _ = SpiralDBKeyedConnector(_PROJECT).service_address()
+    # Undone before the fake is removed, which restores the real module.
+    with monkeypatch.context() as patched:
+        patched.setattr(connector_module, "sp", object())
+        with pytest.raises(ImportError, match="spiral-sdk"):
+            _ = default_service_address()
+        with pytest.raises(ImportError, match="spiral-sdk"):
+            _ = SpiralDBKeyedConnector(_PROJECT).service_address()
