@@ -1260,7 +1260,8 @@ class SideEffectJobNode(RunHoldingNode, SideEffectNode):
 
         In a job it is the job's view at ``job.database.at(*job.name)``; the log's
         table is at the node's own path within it. Read-only: set through
-        ``attach_databases``. A load-only run reads it and never writes it (ITL-2267).
+        ``attach_databases``. A load-only run delivers nothing, so it neither reads nor
+        writes the log; the attached database stays as it is (ITL-2267).
 
         Returns:
             The attached database, or ``None`` until databases are attached.

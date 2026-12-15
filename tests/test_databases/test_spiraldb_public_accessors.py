@@ -127,8 +127,10 @@ def test_a_restricted_copy_keeps_the_location(project: Any) -> None:
     ],
 )
 def test_service_addresses_are_normalized(project: Any, spelling: str) -> None:
-    """Two spellings of one address give one service address, on the source and on
-    its connector (Q9)."""
+    """Two spellings of one address give one service address (Q9).
+
+    Checked on the source and on its connector.
+    """
     overrides = {"server.url": spelling}
     source = SpiralDBTableSource(
         _PROJECT, "readings", overrides=overrides, tag_only_columns=True
@@ -216,8 +218,10 @@ def test_a_connector_names_its_project_after_close(project: Any, dataset: str) -
 
 
 def test_listing_reads_no_schema_table(project: Any) -> None:
-    """``get_table_names`` is SpiralDB's own listing: an incomplete schema table, which
-    any read of it refuses, does not stop it (Q5)."""
+    """``get_table_names`` is SpiralDB's own listing, reading no schema table (Q5).
+
+    An incomplete schema table, which any read of it refuses, does not stop it.
+    """
     project.create_table(
         "partial.readings", key_schema=[_SCHEMA.field("unit"), _SCHEMA.field("t")]
     ).write(_rows())

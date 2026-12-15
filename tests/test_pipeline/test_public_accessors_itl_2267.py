@@ -10,8 +10,10 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from collections.abc import Iterator
 from typing import Any
 
+import pyarrow as pa
 import pytest
 
 from orcapod import PipelineJob, PipelineRepository, function_pod
@@ -25,8 +27,9 @@ from orcapod.databases import (
 from orcapod.operators import SelectDataColumns
 from orcapod.pipeline import serialization
 from orcapod.side_effects import SideEffectJobNode, SideEffectPod, tap_pod
-from orcapod.sources import CSVSource, DerivedSource, DictSource
-from orcapod.types import CacheMode
+from orcapod.sources import CSVSource, DerivedSource, DictSource, SpiralDBTableSource
+from orcapod.types import CacheMode, Condition
+from tests.test_databases import fake_spiral_sdk
 
 NAME = ("reports", "daily")
 
@@ -257,8 +260,11 @@ def test_to_json_is_what_save_writes(tmp_path: Path) -> None:
 
 
 def test_to_json_is_covered_by_the_marked_job_refusal() -> None:
-    """``to_json`` is a guarded public method: the enumeration in
-    ``test_marked_job_refuses_every_member`` calls it on a marked job."""
+    """``to_json`` is a guarded public method, not an inspection one.
+
+    The enumeration in ``test_marked_job_refuses_every_member`` calls it on a marked
+    job.
+    """
     from orcapod.pipeline.job import PIPELINE_JOB_INSPECTION
 
     assert "to_json" not in PIPELINE_JOB_INSPECTION
@@ -303,6 +309,7 @@ def test_a_rebind_in_the_validator_changes_nothing_stored() -> None:
     validated: list[str] = []
 
     def rebind_after_checking(document: str) -> None:
+        """Record the document, then rebind the job's slot."""
         validated.append(document)
         job.bind(sources={"measurements_1": _source(7, "other_measurements")})
 
@@ -321,6 +328,7 @@ def test_a_validator_that_raises_publishes_nothing() -> None:
     refusal = ValueError("not reviewed")
 
     def refuse(document: str) -> None:
+        """Refuse every document."""
         raise refusal
 
     with pytest.raises(ValueError) as caught:
@@ -376,6 +384,7 @@ def _record_rebuilds(monkeypatch: pytest.MonkeyPatch, calls: list[str]) -> None:
             _name: str = name,
             **kwargs: object,
         ) -> object:
+            """Record the rebuilder's name, then call it."""
             calls.append(_name)
             return _original(*args, **kwargs)
 
@@ -406,6 +415,7 @@ def test_a_load_validator_runs_before_any_source_is_rebuilt(
     _record_rebuilds(monkeypatch, calls)
 
     def accept(document: str) -> None:
+        """Record that the validator ran, and accept."""
         calls.append("validator")
 
     _ = repository.load(NAME, read_only=read_only, database=database, validator=accept)
@@ -417,6 +427,7 @@ def test_a_load_validator_runs_before_any_source_is_rebuilt(
     refusal = RuntimeError("refused before rebuilding")
 
     def refuse(document: str) -> None:
+        """Record that the validator ran, then refuse."""
         calls.append("validator")
         raise refusal
 
@@ -428,19 +439,73 @@ def test_a_load_validator_runs_before_any_source_is_rebuilt(
     assert calls == ["validator"]
 
 
-def test_both_validators_take_the_restriction_policy_into_account() -> None:
-    """The document checked on publish is the stored one, also when restrictions are
-    stripped or kept."""
-    job = _job(InMemoryArrowDatabase())
-    repository = PipelineRepository(InMemoryArrowDatabase())
-    for keep in (False, True):
-        seen: list[str] = []
-        stored: list[str] = []
-        publication = repository.publish(
-            job, (*NAME, str(keep)), keep_restrictions=keep, validator=seen.append
+def _restricted_spiral_job(tmp_path: Path) -> Iterator[PipelineJob]:
+    """A job over a SpiralDB table (fake SDK) restricted by ``where(unit="u1")``."""
+    keys = [
+        pa.field("unit", pa.large_string(), False),
+        pa.field("t", pa.int64(), False),
+    ]
+    schema = pa.schema([*keys, pa.field("x", pa.int64(), False)])
+    with fake_spiral_sdk.install(tmp_path / "spiral"):
+        table = fake_spiral_sdk.ExternalProject("p1").create_table(
+            "d1.units", key_schema=keys
         )
-        _ = repository.load(publication.name, validator=stored.append)
-        assert stored == seen
+        table.write(
+            pa.Table.from_pydict(
+                {"unit": ["u0", "u1", "u1"], "t": [0, 1, 2], "x": [1, 2, 3]},
+                schema=schema,
+            )
+        )
+        table.record(schema)
+        source = SpiralDBTableSource(
+            "p1", "units", dataset="d1", tag_only_columns=True
+        ).where(unit="u1")
+        job = PipelineJob(name="daily", database=InMemoryArrowDatabase())
+        with job:
+            _ = double.pod(source, label="doubled")
+        yield job
+
+
+@function_pod(output_keys="doubled")
+def double(x: int) -> int:
+    """Double the input column."""
+    return 2 * x
+
+
+def _saved_where(document: str) -> object:
+    """The ``where`` mapping the one saved source of ``document`` records."""
+    (config,) = json.loads(document)["bindings"]["sources"].values()
+    return config["where"]
+
+
+def test_both_validators_take_the_restriction_policy_into_account(
+    tmp_path: Path,
+) -> None:
+    """The validator sees the stored document, restriction stripped or kept.
+
+    Over a source restricted by ``where``, the document checked on publish and the
+    one checked on load both omit the restriction by default, and both keep it with
+    ``keep_restrictions=True``.
+    """
+    for job in _restricted_spiral_job(tmp_path):
+        assert _saved_where(job.to_json()) != {}
+        repository = PipelineRepository(InMemoryArrowDatabase())
+        for keep in (False, True):
+            seen: list[str] = []
+            stored: list[str] = []
+            publication = repository.publish(
+                job, (*NAME, str(keep)), keep_restrictions=keep, validator=seen.append
+            )
+            _ = repository.load(
+                publication.name, read_only=True, validator=stored.append
+            )
+            assert stored == seen
+            if keep:
+                assert Condition.from_config(_saved_where(seen[0])) == Condition.of(
+                    unit="u1"
+                )
+            else:
+                assert _saved_where(seen[0]) == {}
 
 
 # ------------------------------------------------- an equivalent publication returned
@@ -453,8 +518,10 @@ def _ran(job: PipelineJob) -> PipelineJob:
 
 
 def test_an_equivalent_existing_publication_is_validated_as_stored() -> None:
-    """Publications are compared without run metadata, so ``publish`` can return one
-    that stores another document than the candidate: that document is validated too.
+    """An existing equivalent publication's own stored document is validated too.
+
+    Publications are compared without run metadata, so ``publish`` can return one
+    that stores another document than the candidate.
     """
     database = InMemoryArrowDatabase()
     repository = PipelineRepository(InMemoryArrowDatabase())
@@ -472,6 +539,7 @@ def test_an_equivalent_existing_publication_is_validated_as_stored() -> None:
     assert seen == [candidate, stored[0]]
 
     def refuse_the_unrun(document: str) -> None:
+        """Refuse a document whose run status is not the candidate's."""
         if (
             json.loads(document)["run"]["status"]
             != json.loads(candidate)["run"]["status"]
@@ -484,9 +552,12 @@ def test_an_equivalent_existing_publication_is_validated_as_stored() -> None:
 
 
 def test_a_publisher_that_wins_the_version_has_its_document_validated() -> None:
-    """Another publisher stores an equivalent document at the chosen version between
-    the check of the candidate and its write: the winner's stored document is
-    validated before its publication is returned."""
+    """A publisher that wins the version has its stored document validated.
+
+    Another publisher stores an equivalent document at the chosen version between the
+    check of the candidate and its write; the winner's document is validated before
+    its publication is returned.
+    """
     database = InMemoryArrowDatabase()
     store = InMemoryArrowDatabase()
     ours, theirs = PipelineRepository(store), PipelineRepository(store)
@@ -498,6 +569,7 @@ def test_a_publisher_that_wins_the_version_has_its_document_validated() -> None:
     seen: list[str] = []
 
     def publish_theirs_first(document: str) -> None:
+        """Record the document; on the first call, let the other publisher win."""
         seen.append(document)
         if len(seen) == 1:
             _ = theirs.publish(winner_job, NAME)
@@ -512,6 +584,7 @@ class _CountingDatabase(InMemoryArrowDatabase):
     """An in-memory database that counts reads of a record by id."""
 
     def __init__(self) -> None:
+        """Start with no reads counted."""
         super().__init__()
         self.reads_by_id = 0
 
@@ -522,9 +595,11 @@ class _CountingDatabase(InMemoryArrowDatabase):
 
 
 def test_a_written_publication_is_validated_from_its_readback() -> None:
-    """The write's own readback gives the stored document the validator sees: a
-    publish that writes reads storage no more with a validator than without, so a
-    read after the write is resolved cannot fail a committed publication."""
+    """A written publication is validated from the write's own readback.
+
+    A publish that writes reads storage no more with a validator than without, so a
+    read after the write is resolved cannot fail a committed publication.
+    """
     counts: list[int] = []
     for validator in (None, _ignore):
         store = _CountingDatabase()
@@ -542,8 +617,10 @@ def _ignore(document: str) -> None:
 
 
 def test_read_json_is_what_the_validators_see() -> None:
-    """``read_json`` gives, byte for byte, the document the publish and load
-    validators receive, for the latest version and a named one."""
+    """``read_json`` gives, byte for byte, what the publish and load validators see.
+
+    Checked for the latest version and for a named one.
+    """
     database = InMemoryArrowDatabase()
     job = _job(database)
     repository = PipelineRepository(InMemoryArrowDatabase())
@@ -640,7 +717,7 @@ def test_a_side_effect_node_gives_its_invocation_log_database() -> None:
 
 
 def test_a_load_only_run_leaves_the_invocation_log_unchanged() -> None:
-    """A load-only run reads the log and writes nothing to it."""
+    """A load-only run delivers nothing and leaves every table and the accessor as is."""
     DELIVERED.clear()
     database = InMemoryArrowDatabase()
     job = _tap_job(database)

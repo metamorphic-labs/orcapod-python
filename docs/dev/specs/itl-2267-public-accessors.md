@@ -106,7 +106,8 @@ The developer decided the downstream library's further requests the same day. Ad
     read-only: the database the node keeps its invocation log (`tdb_v2`) in; in a job the
     view `job.database.at(*job.name)`; `None` until databases are attached. Named for what
     it holds, not `pipeline_database` (decision 9 still gives the side-effect node no
-    `pipeline_database`). A load-only run reads it and writes nothing to it.
+    `pipeline_database`). A load-only run delivers nothing, so it neither reads nor
+    writes the log; the accessor still gives the same database.
 
 Declined:
 
