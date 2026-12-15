@@ -1,0 +1,20 @@
+table: key (session string, t int64), 2 sessions x 500,000 rows, data value int64 + payload 64 bytes; 10 disjoint appends in 33.4 s
+one whole session, one key range: 70.54 s, 500,000 rows
+windows of 50 rows, half-open, spread evenly; 3 repeats
+N=10 (500 rows in windows)
+  ranges      : median   36.78 s (min 8.46, max 57.03), transferred 500, kept 500
+  cover       : median   29.78 s (min 26.92, max 30.45), transferred 450,050, kept 500
+  cover_filter: median   16.21 s (min 14.04, max 16.74), transferred 450,050, kept 500
+N=100 (5,000 rows in windows)
+  ranges      : median   11.96 s (min 11.89, max 15.14), transferred 5,000, kept 5,000
+  cover       : median   15.32 s (min 14.58, max 15.61), transferred 495,050, kept 5,000
+  cover_filter: median   13.98 s (min 13.53, max 18.65), transferred 495,050, kept 5,000
+N=1000 (50,000 rows in windows)
+  ranges      : median   15.29 s (min 14.23, max 15.36), transferred 50,000, kept 50,000
+  cover       : median   14.96 s (min 14.19, max 17.67), transferred 499,550, kept 50,000
+  cover_filter: median   23.49 s (min 15.68, max 31.19), transferred 499,550, kept 50,000
+N=4000 (200,000 rows in windows)
+  ranges      : median   18.13 s (min 13.67, max 23.85), transferred 200,000, kept 200,000
+  cover       : median   15.99 s (min 14.03, max 18.45), transferred 499,925, kept 200,000
+  cover_filter: median   17.23 s (min 16.05, max 18.54), transferred 499,925, kept 200,000
+table dropped

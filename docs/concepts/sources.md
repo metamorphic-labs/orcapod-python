@@ -858,7 +858,8 @@ counts them. A bound is checked as an equality value is: exactly of the column's
 column, a microsecond for `timestamp[s]`, a naive `datetime` for a zoned column), never
 converted, rounded or clamped. Ranges of strings, binary values, booleans and other
 unsupported types are refused. The source also refuses null tests, `!=`, comparisons
-between columns, `|` and negation of a comparison.
+between columns, negation of a comparison, and any `|` other than an or of windows of one
+column (below).
 
 SpiralDB can use a key range to narrow a scan before applying its filter. A restriction
 can fix a leading key prefix by equality, add a range on the next key column, or range
@@ -902,8 +903,55 @@ rows are transferred; a column's filter is left out when the SDK cannot encode i
 or they exceed the scan's shared budget of 512 membership equalities. Either way the whole tuple is matched exactly after the read, on the
 values as stored (dates and timestamps by their stored counts), before any `limit`. Only a
 source's `where` takes this form (`SpiralDBTableSource`, and `PollingSource`, below);
-`filter` refuses it. Conditions
-joined by `|` are not taken (a follow-up may add them).
+`filter` refuses it.
+
+**Several windows of one column.** `col(c).in_ranges(rows, by=..., closed=...)` keeps the rows
+whose `c` lies in one of several windows; with `by`, each window applies to the rows with the
+`by` values its row starts with. The same restriction can be written as an or (`|`) of
+ranges of that column:
+
+<!-- docs-test: skip -->
+```python
+from orcapod.types import col
+
+# A keyed table (session, timestamp, unit_id): events in a few windows of each session.
+events = SpiralDBTableSource("my-project-123456", "events", dataset="my_dataset")
+windows = [("s1", 1_000, 2_000), ("s1", 5_000, 6_000), ("s2", 0, 500)]
+in_windows = events.where(
+    col("timestamp").in_ranges(windows, by="session", closed="left")
+)
+# The same restriction, written as an or of ranges:
+same = events.where(
+    ((col("session") == "s1") & (col("timestamp") >= 1_000) & (col("timestamp") < 2_000))
+    | ((col("session") == "s1") & (col("timestamp") >= 5_000) & (col("timestamp") < 6_000))
+    | ((col("session") == "s2") & (col("timestamp") >= 0) & (col("timestamp") < 500))
+)
+assert same.condition == in_windows.condition
+```
+
+`closed` is required and says which ends a window includes: `"left"` (`low <= v < high`,
+the usual choice for windows placed one after another), `"both"`, `"right"` or `"none"`; in
+the `|` form the operators say it (`>=` with `<` is `"left"`), and every alternative must use
+the same ones. Each row is `(*by values, low, high)`, the `by` values in the order the `by`
+columns are named; `by` is a set, so naming its columns in another order (with the rows'
+values in that order) is the same restriction, and so is any order of the rows. The bounds
+are integers, dates or datetimes (float ranges are not taken yet); each `by` value follows
+the rules of `col(c).is_in`. Windows of one prefix that overlap, or touch (unless `closed` is
+`"none"`), are merged, so two spellings of one union are one condition; one window left is
+the plain range. In the `|` form each alternative is one lower bound and one upper bound of
+the column, with equalities on the same other columns in every alternative; any other `|`
+(different columns, one bound, a membership inside an alternative, an or of equalities, a
+nested or) is refused with the reason. Outside a source's `where`, `|` keeps its general
+meaning, and `filter` takes it unchanged; `filter` refuses `in_ranges` itself.
+
+When the ranged column is the key column right after the key prefix that the `by` values
+(and other conditions) fix, each window of each prefix is one key range: with key
+`(session, timestamp, unit_id)`, only the rows inside the windows are read. Up to 4,096
+ranges are sent; past that, the windows of one prefix nearest each other are joined, never
+two prefixes' windows. The one exception: when the prefixes alone reach that number, each
+sends one range over its windows, so as many ranges are sent as there are prefixes. Otherwise the scan filter takes the least low end and the greatest
+high end of the windows. Either way, every row is matched exactly after the read, before any
+`limit`.
 
 **A join in a job reads only the keys it can match.** A view that joins a small input (a
 node's results for a few units, a short list of probes) with a large keyed table would read
@@ -2107,8 +2155,8 @@ loaded schema. To resume reading from that source, rebuild it with
 
 `PollingSource.where(...)` restricts a polling source as `SpiralDBTableSource.where` restricts
 a table (ITL-2254): the same `Condition`, the same forms (equalities, `col(c).is_in(...)`,
-`cols(a, b).is_in(tuples)`, ranges of integer, timestamp and date columns) and the same
-refusals. It is a restriction, not an operator: the restricted source has the unrestricted
+`cols(a, b).is_in(tuples)`, ranges of integer, timestamp and date columns, and several
+windows of one column, `col(c).in_ranges(...)` or an or of ranges) and the same refusals. It is a restriction, not an operator: the restricted source has the unrestricted
 one's source id, content hash, pipeline hash, schema, system tags and record ids, and adds no
 step to a pipeline. Every batch `fetch()` returns is matched exactly, in Orcapod, before its
 rows are committed, on the sync and the async path alike; the implementation is not told the

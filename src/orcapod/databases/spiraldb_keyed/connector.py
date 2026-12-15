@@ -29,10 +29,13 @@ from collections import deque
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from copy import copy
+from datetime import date
 from threading import Lock, local
 from typing import TYPE_CHECKING, Any, NamedTuple, cast
 from weakref import WeakValueDictionary, proxy
 
+import numpy as np
+import numpy.typing as npt
 import pyarrow as pa
 import pyarrow.compute as pc
 from typing_extensions import override
@@ -81,6 +84,8 @@ from orcapod.types.condition import (
     ColumnOperand,
     Condition,
     Operator,
+    RangeClosed,
+    RangeMembership,
     Term,
     TupleMembership,
     check_float_equality,
@@ -88,7 +93,7 @@ from orcapod.types.condition import (
     is_range_type,
     timestamp_count,
 )
-from orcapod.utils import arrow_utils
+from orcapod.utils import arrow_utils, range_windows
 from orcapod.utils.warning_utils import outside_orcapod_stacklevel
 
 if TYPE_CHECKING:
@@ -1006,8 +1011,8 @@ def _scan_terms(where: Condition | None, schema: pa.Schema) -> list[_ScanTerm]:
     """Validate and encode all scan literals before deciding how to read."""
     terms: list[_ScanTerm] = []
     for node in () if where is None else where.root.children:
-        if isinstance(node, TupleMembership):
-            continue  # _scan_tuples
+        if isinstance(node, (TupleMembership, RangeMembership)):
+            continue  # _scan_tuples, _scan_ranges
         if not (
             isinstance(node, Term)
             and not node.path.fields
@@ -1081,6 +1086,134 @@ def _scan_tuples(where: Condition | None, schema: pa.Schema) -> list[_ScanTuple]
         tuples.append(_ScanTuple(columns, node.rows, tuple(literals)))
     return tuples
 
+
+class _ScanRanges(NamedTuple):
+    """A ``col(c).in_ranges`` requirement (ITL-2245): validated windows and literals.
+
+    Attributes:
+        node: The condition's node (windows merged, sorted by prefix then low end).
+        column: The ranged column.
+        by: The prefix columns, sorted by name.
+        prefixes: Each prefix's ``by`` values, in the node's order.
+        prefix_literals: Each prefix's SDK literals, ``None`` where the SDK has none.
+        prefix_keys: Each prefix's values in physical key order (``None`` for a column
+            of no key equality type), as ``_plan_tuples`` holds a point.
+        windows: Per prefix, its windows as ``(low, low literal, high, high literal)``,
+            the ends in physical key order, sorted and disjoint.
+    """
+
+    node: RangeMembership
+    column: str
+    by: tuple[str, ...]
+    prefixes: tuple[tuple[object, ...], ...]
+    prefix_literals: tuple[tuple[Any, ...], ...]
+    prefix_keys: tuple[tuple[Any, ...], ...]
+    windows: tuple[tuple[tuple[Any, Any, Any, Any], ...], ...]
+
+    @property
+    def low_inclusive(self) -> bool:
+        """Whether a window includes its low end."""
+        return self.node.closed in ("left", "both")
+
+    @property
+    def high_inclusive(self) -> bool:
+        """Whether a window includes its high end."""
+        return self.node.closed in ("both", "right")
+
+    @property
+    def window_count(self) -> int:
+        """The number of windows, over every prefix."""
+        return sum(len(windows) for windows in self.windows)
+
+    @property
+    def encodable(self) -> bool:
+        """Whether the SDK has a literal for every window end."""
+        return all(
+            low_literal is not None and high_literal is not None
+            for windows in self.windows
+            for _, low_literal, _, high_literal in windows
+        )
+
+
+def _scan_ranges(where: Condition | None, schema: pa.Schema) -> list[_ScanRanges]:
+    """Validate and encode the range memberships of a scan's top level (ITL-2245)."""
+    found: list[_ScanRanges] = []
+    for node in () if where is None else where.root.children:
+        if not isinstance(node, RangeMembership):
+            continue
+        if node.path.fields or any(path.fields for path in node.by):
+            raise ValueError(
+                f"a scan applies a range membership of plain columns only; got {where}"
+            )
+        column = node.path.column
+        field = schema.field(column)
+        if not is_range_type(field.type):
+            raise ValueError(
+                f"column {column!r} holds {field.type}, which takes no range in a scan"
+            )
+        by = tuple(path.column for path in node.by)
+        by_fields = [schema.field(name) for name in by]
+        prefixes: list[tuple[object, ...]] = []
+        prefix_literals: list[tuple[Any, ...]] = []
+        prefix_keys: list[tuple[Any, ...]] = []
+        windows: list[tuple[tuple[Any, Any, Any, Any], ...]] = []
+        for prefix, lows, highs in range_windows.windows_by_prefix(node):
+            encoded: list[Any] = []
+            for name, by_field, value in zip(by, by_fields, prefix, strict=True):
+                check_float_equality(name, value)
+                try:
+                    check_value_for_column(value, by_field, require_exact=True)
+                    encoded.append(_literal(value, by_field.type))
+                except (TypeError, ValueError, OverflowError) as exc:
+                    raise TypeError(f"column {name!r} {exc}") from exc
+            ends: list[tuple[Any, Any, Any, Any]] = []
+            for low, high in zip(lows, highs, strict=True):
+                pair: list[Any] = []
+                for end in (low, high):
+                    try:
+                        check_value_for_column(end, field, require_exact=True)
+                        pair.extend(
+                            (
+                                _physical_key_value(end, field.type),
+                                _literal(end, field.type),
+                            )
+                        )
+                    except (TypeError, ValueError, OverflowError) as exc:
+                        raise TypeError(f"column {column!r} {exc}") from exc
+                ends.append((pair[0], pair[1], pair[2], pair[3]))
+            prefixes.append(prefix)
+            prefix_literals.append(tuple(encoded))
+            prefix_keys.append(
+                tuple(
+                    _physical_key_value(value, by_field.type)
+                    if _is_key_equality_type(by_field.type)
+                    else None
+                    for by_field, value in zip(by_fields, prefix, strict=True)
+                )
+            )
+            windows.append(tuple(ends))
+        found.append(
+            _ScanRanges(
+                node,
+                column,
+                by,
+                tuple(prefixes),
+                tuple(prefix_literals),
+                tuple(prefix_keys),
+                tuple(windows),
+            )
+        )
+    return found
+
+
+_MAX_KEY_RANGES = 4_096
+"""The most key ranges the windows of a range membership send (ITL-2245).
+
+Every window is its own key range up to this many; past it the windows of one prefix
+point nearest each other are joined (``_window_ranges``). Measured live up to 4,000
+ranges with no cost per range above the noise
+(``docs/dev/specs/itl-2245-or-of-ranges.md``, section 4.2.1). One exception: more prefix
+points than this send one range per point, as many as there are points."""
 
 _MAX_KEY_POINTS = 4_096
 """The most point ranges a crossing of several conditions may give (ITL-2242).
@@ -1180,7 +1313,31 @@ class _TupleCheck:
             stage = compute.unique(combined)
             self._stages.append(stage)
             code = compute.index_in(combined, value_set=stage).cast(pa.int64())
+        # Each wanted tuple's code, in the order given (distinct tuples: distinct codes).
+        self._codes = code
         self._wanted = compute.unique(code)
+
+    def positions(self, batch: pa.RecordBatch) -> Any:
+        """Return, per row, the index of the wanted tuple its columns are (in the order
+        the tuples were given), or null for none; a null in any column is none."""
+        compute: Any = pc
+        code: Any = None
+        for i, column in enumerate(self.columns):
+            array = batch.column(column)
+            distinct = self._distinct[i]
+            if pa.types.is_floating(array.type):
+                array = array.cast(pa.float64()).view(pa.uint64())
+            elif distinct.type != array.type:
+                distinct = distinct.cast(array.type)
+            index = compute.index_in(array, value_set=distinct).cast(pa.int64())
+            if code is None:
+                code = index
+                continue
+            combined = compute.add(compute.multiply(code, len(distinct)), index)
+            code = compute.index_in(combined, value_set=self._stages[i - 1]).cast(
+                pa.int64()
+            )
+        return compute.index_in(code, value_set=self._codes)
 
     def mask(self, batch: pa.RecordBatch) -> Any:
         """Return where the batch's columns together are one of the wanted tuples; a
@@ -1209,6 +1366,68 @@ class _TupleCheck:
         return compute.fill_null(compute.is_in(code, value_set=self._wanted), False)
 
 
+class _RangeCheck:
+    """A range membership compared after the read (ITL-2245), vectorized.
+
+    A row's prefix is found as a tuple membership finds its tuple (``_TupleCheck``,
+    values compared as SpiralDB stores them); its value of the ranged column is
+    compared with its prefix's windows by stored order value (an integer as it is, a
+    date or timestamp as its count: ``range_windows``), never as a Python value. A
+    null fails.
+
+    Attributes:
+        columns: The columns compared: the ``by`` columns, then the ranged one.
+    """
+
+    def __init__(self, ranges: _ScanRanges, kinds: Mapping[str, pa.DataType]) -> None:
+        """Prepare the windows of ``ranges`` for columns of the stored ``kinds``."""
+        self.columns = (*ranges.by, ranges.column)
+        self._column = ranges.column
+        self._closed: RangeClosed = ranges.node.closed
+        arrow_type = kinds[ranges.column]
+        self._windows = [
+            (
+                range_windows.bound_values(lows, arrow_type),
+                range_windows.bound_values(highs, arrow_type),
+            )
+            for _, lows, highs in range_windows.windows_by_prefix(ranges.node)
+        ]
+        self._prefixes = (
+            _TupleCheck(
+                ranges.by,
+                [
+                    _membership_values(
+                        tuple(prefix[i] for prefix in ranges.prefixes), kinds[name]
+                    )
+                    for i, name in enumerate(ranges.by)
+                ],
+            )
+            if ranges.by
+            else None
+        )
+
+    def positions(self, batch: pa.RecordBatch) -> npt.NDArray[np.int64]:
+        """Return the window each row is in (numbered prefix after prefix), or -1."""
+        values, valid = range_windows.order_values(batch.column(self._column))
+        if self._prefixes is None:
+            prefix = np.zeros(len(values), dtype=np.int64)
+        else:
+            compute: Any = pc
+            found = compute.fill_null(self._prefixes.positions(batch), -1)
+            prefix = np.asarray(found.to_numpy(zero_copy_only=False), dtype=np.int64)
+        return range_windows.window_positions(
+            prefix, values, valid, self._windows, self._closed
+        )
+
+    def mask(self, batch: pa.RecordBatch) -> Any:
+        """Return where each row lies in a window of its prefix."""
+        return pa.array(self.positions(batch) >= 0, type=pa.bool_())
+
+
+_RowCheck = _TupleCheck | _RangeCheck
+"""What a scan compares after the read: a tuple or a range membership."""
+
+
 class _TuplePlan(NamedTuple):
     """A scan's key ranges with its tuple memberships (``_plan_tuples``).
 
@@ -1220,12 +1439,16 @@ class _TuplePlan(NamedTuple):
             check's ``superset`` (a membership per column outside the prefix):
             when no range on a key column after the prefix narrows the read, so the
             ranges read every row of each prefix. The exact check still follows.
+        windowed: The range membership whose windows the ranges carry, if any
+            (ITL-2245): the one on the key column right after the prefix whose ``by``
+            columns lie in the prefix.
     """
 
     ranges: list[sp.KeyRange] | None
     handled: set[str]
     checks: list[_TupleCheck]
     push_superset: bool
+    windowed: _ScanRanges | None = None
 
 
 def _tightest(
@@ -1250,6 +1473,7 @@ def _plan_tuples(
     terms: Sequence[_ScanTerm],
     key_columns: Sequence[str],
     schema: pa.Schema,
+    ranges: Sequence[_ScanRanges] = (),
 ) -> _TuplePlan:
     """Plan the key ranges of a scan with tuple memberships, and what stays to compare
     after the read (ITL-2242).
@@ -1272,11 +1496,18 @@ def _plan_tuples(
     with the prefix columns beside them only where the wanted values differ between
     two points the ranges read.
 
+    A range membership (ITL-2245) whose ranged column is the key column right after
+    the prefix, and whose ``by`` columns lie in it, splits each point's range into one
+    range per window of the point's prefix (``_window_ranges``). Its prefixes take part
+    in the prefix as a tuple membership of the ``by`` columns, which the caller passes
+    among ``tuples``.
+
     Args:
         tuples: The scan's tuple memberships.
         terms: The scan's other terms.
         key_columns: The table's key columns in key order.
         schema: The stored schema of the snapshot.
+        ranges: The scan's range memberships.
     """
     equalities: dict[str, list[_ScanTerm]] = {}
     memberships: dict[str, list[_ScanTerm]] = {}
@@ -1302,7 +1533,11 @@ def _plan_tuples(
         ]
         for scan_tuple in tuples
     ]
-    size = sum(len(rows) for rows in physical_rows) + sum(len(t.values) for t in terms)
+    size = (
+        sum(len(rows) for rows in physical_rows)
+        + sum(len(t.values) for t in terms)
+        + sum(r.window_count for r in ranges)
+    )
     work = _PlanningWork(max(_MAX_PLANNING_WORK, _PLANNING_WORK_PER_VALUE * size))
 
     def single(column: str) -> tuple[dict[Any, Any] | None, dict[Any, Any]]:
@@ -1426,12 +1661,15 @@ def _plan_tuples(
         points = grown
         literal_of.append({**from_tuples, **known})
 
-    if not prefix:
-        ranges, handled = _scan_key_ranges(terms, key_columns, schema)
-        narrowed = ranges is not None
+    windowed = _windowed(ranges, prefix, key_columns, kinds)
+    planned: list[sp.KeyRange] | None
+    if not prefix and windowed is None:
+        planned, handled = _scan_key_ranges(terms, key_columns, schema)
+        narrowed = planned is not None
     else:
+        # The windows take no membership out of the filter when no column is fixed.
         handled = {column for column in prefix if column in memberships}
-        ranges, narrowed = _prefix_ranges(
+        planned, narrowed = _prefix_ranges(
             points,
             literal_of,
             prefix,
@@ -1441,13 +1679,169 @@ def _plan_tuples(
             options,
             compares,
             work,
+            windowed,
         )
     checks: list[_TupleCheck] = []
     for scan_tuple in tuples:
         check = _residual_check(scan_tuple, prefix, points, kinds)
         if check is not None:
             checks.append(check)
-    return _TuplePlan(ranges, handled, checks, push_superset=not narrowed)
+    return _TuplePlan(planned, handled, checks, not narrowed, windowed)
+
+
+def _windowed(
+    ranges: Sequence[_ScanRanges],
+    prefix: Sequence[str],
+    key_columns: Sequence[str],
+    kinds: Mapping[str, pa.DataType],
+) -> _ScanRanges | None:
+    """Return the range membership whose windows the key ranges carry (ITL-2245), or
+    ``None``: the first whose ranged column is the key column right after ``prefix``
+    (of an integer, date or microsecond timestamp type, every end encodable) and whose
+    ``by`` columns all lie in ``prefix``."""
+    if len(key_columns) <= len(prefix):
+        return None
+    following = key_columns[len(prefix)]
+    if not _is_key_range_type(kinds[following]):
+        return None
+    for candidate in ranges:
+        if (
+            candidate.column == following
+            and set(candidate.by) <= set(prefix)
+            and candidate.encodable
+        ):
+            return candidate
+    return None
+
+
+def _span(low: Any, high: Any) -> int:
+    """Return the key span from ``low`` to ``high`` (physical values: an integer, a
+    timestamp count, or a date, in days)."""
+    if isinstance(low, date):
+        return (high - low).days
+    return high - low
+
+
+def _window_ranges(
+    entries: Sequence[
+        tuple[
+            tuple[Any, ...],
+            tuple[Any, ...],
+            tuple[Any, Any, bool] | None,
+            tuple[Any, Any, bool] | None,
+        ]
+    ],
+    windowed: _ScanRanges,
+    prefix: Sequence[str],
+    work: _PlanningWork,
+) -> list[sp.KeyRange]:
+    """Return the key ranges of the windows of each prefix point (ITL-2245), in key
+    order.
+
+    Each entry is a point: its literals, its physical values, and its tightest lower
+    and upper bound on the windowed column (``_prefix_ranges``). Each window of the
+    point's prefix becomes one range, clipped by those bounds; a window clipped to
+    nothing, and a point with no window, give none. Past ``_MAX_KEY_RANGES`` the
+    windows nearest each other within a point are joined, smallest key gap first, never
+    two points' windows; when the points alone reach the cap, each point keeps one
+    range over its windows. When planning passes ``work``'s limit, each point keeps one
+    range over its windows. The exact check follows the read, so no plan changes the
+    rows.
+    """
+    places = [prefix.index(column) for column in windowed.by]
+    by_key = dict(zip(windowed.prefix_keys, windowed.windows, strict=True))
+    low_inclusive, high_inclusive = windowed.low_inclusive, windowed.high_inclusive
+
+    def clipped(
+        low: tuple[Any, Any, bool],
+        high: tuple[Any, Any, bool],
+        lower: tuple[Any, Any, bool] | None,
+        upper: tuple[Any, Any, bool] | None,
+    ) -> tuple[tuple[Any, Any, bool], tuple[Any, Any, bool]] | None:
+        """Return a window's ends narrowed by a point's bounds, or ``None`` when no
+        key is left: the ends cross, or they are equal and either is exclusive."""
+        start = _tightest([low, *([lower] if lower else [])], lower=True)
+        end = _tightest([high, *([upper] if upper else [])], lower=False)
+        assert start is not None and end is not None
+        if start[0] > end[0] or (start[0] == end[0] and not (start[2] and end[2])):
+            return None
+        return start, end
+
+    per_point: list[
+        tuple[
+            tuple[Any, ...], list[tuple[tuple[Any, Any, bool], tuple[Any, Any, bool]]]
+        ]
+    ] = []
+    try:
+        for literals, point, lower, upper in entries:
+            windows = by_key.get(tuple(point[place] for place in places), ())
+            work.charge(len(windows))
+            kept = [
+                window
+                for low, low_literal, high, high_literal in windows
+                if (
+                    window := clipped(
+                        (low, low_literal, low_inclusive),
+                        (high, high_literal, high_inclusive),
+                        lower,
+                        upper,
+                    )
+                )
+                is not None
+            ]
+            if kept:
+                per_point.append((literals, kept))
+    except _PlanningTooCostly:
+        # One range per point, over its windows (the first's low, the last's high).
+        per_point = []
+        for literals, point, lower, upper in entries:
+            windows = by_key.get(tuple(point[place] for place in places), ())
+            if not windows:
+                continue
+            covering = clipped(
+                (windows[0][0], windows[0][1], low_inclusive),
+                (windows[-1][2], windows[-1][3], high_inclusive),
+                lower,
+                upper,
+            )
+            if covering is not None:
+                per_point.append((literals, [covering]))
+    total = sum(len(kept) for _, kept in per_point)
+    if total > _MAX_KEY_RANGES:
+        if len(per_point) >= _MAX_KEY_RANGES:
+            per_point = [
+                (literals, [(kept[0][0], kept[-1][1])]) for literals, kept in per_point
+            ]
+        else:
+            gaps = sorted(
+                (_span(kept[i][1][0], kept[i + 1][0][0]), point, i)
+                for point, (_, kept) in enumerate(per_point)
+                for i in range(len(kept) - 1)
+            )
+            joined = {(point, i) for _, point, i in gaps[: total - _MAX_KEY_RANGES]}
+            merged_points: list[
+                tuple[
+                    tuple[Any, ...],
+                    list[tuple[tuple[Any, Any, bool], tuple[Any, Any, bool]]],
+                ]
+            ] = []
+            for point, (literals, kept) in enumerate(per_point):
+                merged = [kept[0]]
+                for i in range(1, len(kept)):
+                    if (point, i - 1) in joined:
+                        merged[-1] = (merged[-1][0], kept[i][1])
+                    else:
+                        merged.append(kept[i])
+                merged_points.append((literals, merged))
+            per_point = merged_points
+    return [
+        sp.KeyRange(
+            sp.KeyBound((*literals, start[1]), inclusive=start[2]),
+            sp.KeyBound((*literals, end[1]), inclusive=end[2]),
+        )
+        for literals, kept in per_point
+        for start, end in kept
+    ]
 
 
 def _prefix_ranges(
@@ -1460,6 +1854,7 @@ def _prefix_ranges(
     options: Callable[..., Any],
     compares: Mapping[str, Sequence[_ScanTerm]],
     work: _PlanningWork,
+    windowed: _ScanRanges | None = None,
 ) -> tuple[list[sp.KeyRange], bool]:
     """Return one key range per prefix point, in key order, each narrowed by the
     tightest bounds on the next key column (``_plan_tuples``), and whether any range
@@ -1469,7 +1864,8 @@ def _prefix_ranges(
     set (``options`` shares one set between points that allow the same values). When
     that work passes ``work``'s limit, no range is narrowed by those values: each keeps
     only the next column's range terms, and what the tuples allow there is matched
-    after the read."""
+    after the read. With ``windowed`` (ITL-2245), each point's range is split into its
+    windows (``_window_ranges``)."""
     following = key_columns[len(prefix)] if len(key_columns) > len(prefix) else None
     values: Callable[[tuple[Any, ...]], set[Any] | None] | None = None
     known: dict[Any, Any] = {}
@@ -1511,6 +1907,14 @@ def _prefix_ranges(
             allows = [None] * len(ordered)
     ranges: list[sp.KeyRange] = []
     narrowed = False
+    entries: list[
+        tuple[
+            tuple[Any, ...],
+            tuple[Any, ...],
+            tuple[Any, Any, bool] | None,
+            tuple[Any, Any, bool] | None,
+        ]
+    ] = []
     for point, allowed in zip(ordered, allows, strict=True):
         literals = tuple(literal_of[i][value] for i, value in enumerate(point))
         lowers, uppers = list(fixed), list(above)
@@ -1531,6 +1935,9 @@ def _prefix_ranges(
             )
         ):
             continue  # no row of this point can match
+        if windowed is not None:
+            entries.append((literals, point, lower, upper))
+            continue
         start = sp.KeyBound(literals)
         end = start
         if lower is not None:
@@ -1539,6 +1946,8 @@ def _prefix_ranges(
             end = sp.KeyBound((*literals, upper[1]), inclusive=upper[2])
         narrowed = narrowed or lower is not None or upper is not None
         ranges.append(sp.KeyRange(start, end))
+    if windowed is not None:
+        return _window_ranges(entries, windowed, prefix, work), True
     return ranges, narrowed
 
 
@@ -1956,20 +2365,24 @@ class _ReadPlan(NamedTuple):
         predicate: The filter SpiralDB applies, or ``None``.
         local: The equalities compared here, in the order given.
         local_memberships: The memberships compared here, with their value sets.
-        checks: What remains of each tuple membership, compared here.
+        checks: What remains of each tuple membership, and every range membership,
+            compared here.
         reading: How the scanned columns are read.
         scanned: The columns scanned, in the snapshot's order; ``None`` for all.
         wanted: The columns handed out, in the snapshot's order; ``None`` for all.
+        windowed: The range membership whose windows the key ranges carry, if any
+            (ITL-2245).
     """
 
     key_ranges: list[Any] | None
     predicate: Any
     local: list[tuple[str, object]]
     local_memberships: list[tuple[str, pa.Array[Any]]]
-    checks: list[_TupleCheck]
+    checks: list[_RowCheck]
     reading: _Reading
     scanned: list[str] | None
     wanted: list[str] | None
+    windowed: _ScanRanges | None = None
 
     @property
     def has_local(self) -> bool:
@@ -1984,6 +2397,7 @@ def _plan_read(
     reading: _Reading,
     columns: Sequence[str] | None,
     *,
+    ranges: Sequence[_ScanRanges] = (),
     ranged: bool = True,
 ) -> _ReadPlan:
     """Plan one scan: its key ranges, its filter and what is compared after the read.
@@ -1994,19 +2408,27 @@ def _plan_read(
         key_columns: The table's key columns in key order.
         reading: How the snapshot is read.
         columns: The columns to hand out; ``None`` for every column.
+        ranges: The scan's range memberships (ITL-2245). Each is compared exactly
+            after the read. Its prefixes plan the key ranges as a tuple membership
+            of its ``by`` columns; when its ranged column is the key column after the
+            prefix, the ranges carry its windows; otherwise the filter takes the
+            least low end and the greatest high end of its windows, within the budget.
         ranged: Whether to plan key ranges. Without them every condition goes to the
             filter or is compared after the read, and the key columns are always
             scanned: a key-planned piece sends its own key range and goes on after
             its last row's key (ITL-2026).
     """
     planned_keys = key_columns if ranged else ()
-    # With tuple memberships every condition plans the key ranges together
-    # (ITL-2242); the ranges also enforce the memberships of the prefix columns.
-    checks: list[_TupleCheck] = []
+    # With tuple or range memberships every condition plans the key ranges together
+    # (ITL-2242, ITL-2245); the ranges also enforce the memberships of the prefix
+    # columns. A range membership's prefixes are a tuple membership of its by columns.
+    prefixes = [_ScanTuple(r.by, r.prefixes, r.prefix_literals) for r in ranges if r.by]
+    tuple_checks: list[_TupleCheck] = []
     push_superset = False
-    if tuples:
-        key_ranges, handled, checks, push_superset = _plan_tuples(
-            tuples, terms, planned_keys, reading.found
+    windowed: _ScanRanges | None = None
+    if tuples or ranges:
+        key_ranges, handled, tuple_checks, push_superset, windowed = _plan_tuples(
+            [*tuples, *prefixes], terms, planned_keys, reading.found, ranges
         )
     else:
         key_ranges, handled = _scan_key_ranges(terms, planned_keys, reading.found)
@@ -2070,7 +2492,7 @@ def _plan_read(
     # tuples' values passes it): it saves the transfer of a whole prefix's
     # rows. With a narrowing range the ranges alone measured faster.
     if push_superset:
-        for check in checks:
+        for check in tuple_checks:
             for column, literals in sorted(check.superset.items()):
                 if len(literals) > membership_budget:
                     continue
@@ -2090,6 +2512,25 @@ def _plan_read(
         field = sp.column(column)
         predicates.extend((sp.gte(field, low[1]), sp.lte(field, high[1])))
         pushed_comparisons += 2
+    # A range membership the key ranges do not carry: the filter takes its covering
+    # bounds, within the budget (ITL-2245). The exact check follows either way.
+    for scan_ranges in ranges:
+        if scan_ranges is windowed or not scan_ranges.encodable:
+            continue
+        if pushed_comparisons + 2 > _MAX_SCAN_COMPARISONS:
+            break
+        lows = [windows[0] for windows in scan_ranges.windows]
+        highs = [windows[-1] for windows in scan_ranges.windows]
+        low = min(lows, key=lambda window: window[0])
+        high = max(highs, key=lambda window: window[2])
+        field = sp.column(scan_ranges.column)
+        predicates.extend((sp.gte(field, low[1]), sp.lte(field, high[3])))
+        pushed_comparisons += 2
+    kinds = {name: reading.found.field(name).type for name in reading.found.names}
+    checks: list[_RowCheck] = [
+        *tuple_checks,
+        *(_RangeCheck(scan_ranges, kinds) for scan_ranges in ranges),
+    ]
     wanted: list[str] | None = None
     scanned: list[str] | None = None
     if columns is not None:
@@ -2112,7 +2553,51 @@ def _plan_read(
         reading,
         scanned,
         wanted,
+        windowed,
     )
+
+
+def _piece_groups(
+    keys: pa.Table,
+    key_columns: Sequence[str],
+    bounds: Sequence[pa.Array[Any]],
+    windowed: _ScanRanges | None,
+    found: pa.Schema,
+) -> pa.Array[Any] | pa.ChunkedArray[Any]:
+    """Return the values whose changes split the matching keys into pieces (ITL-2026).
+
+    The leading key column; with ``windowed`` (ITL-2245), a number per key that
+    changes where a prefix key column (every key column ahead of the windowed one)
+    changes value or the keys cross into another window,
+    so ``piece_bounds`` never puts the keys of two windows into one piece.
+
+    Args:
+        keys: The matching keys, in key order.
+        key_columns: The key columns in key order.
+        bounds: The keys as SpiralDB stores them, one array per key column.
+        windowed: The range membership whose windows the key scan's ranges carry.
+        found: The snapshot's schema, as SpiralDB reports it.
+    """
+    leading = keys.column(key_columns[0])
+    if windowed is None or keys.num_rows < 2:
+        return leading
+    kinds = {name: found.field(name).type for name in found.names}
+    batch = pa.RecordBatch.from_arrays(list(bounds), names=list(key_columns))
+    window = _RangeCheck(windowed, kinds).positions(batch)
+    compute: Any = pc
+    changed = window[1:] != window[:-1]
+    # Every key column ahead of the windowed one is the prefix: a change there is a
+    # new prefix point, whose keys a piece of the previous one must not reach. Two
+    # points can share one window when the prefix holds more than the by columns.
+    for column in bounds[: key_columns.index(windowed.column)]:
+        changed |= np.asarray(
+            compute.fill_null(
+                compute.not_equal(column.slice(1), column.slice(0, len(column) - 1)),
+                True,
+            ).to_numpy(zero_copy_only=False),
+            dtype=np.bool_,
+        )
+    return pa.array(np.concatenate(([0], np.cumsum(changed))), type=pa.int64())
 
 
 def _require_key_ranges(
@@ -2416,16 +2901,26 @@ class SpiralDBTable:
         reading = self._reading(table)
         terms = _scan_terms(where, reading.found)
         tuples = _scan_tuples(where, reading.found)
+        ranges = _scan_ranges(where, reading.found)
         key_columns = self.key_columns
-        plan = _plan_read(terms, tuples, key_columns, reading, columns)
+        plan = _plan_read(terms, tuples, key_columns, reading, columns, ranges=ranges)
         if plan.key_ranges == []:
             return
         # Whether any condition names the leading key column: only a restriction that
         # leaves it free is bounded below (ITL-2259). A planner that declines a range
         # for another reason (a condition on a later key column after a gap) is not.
-        leading_free = not any(
-            term.column == key_columns[0] for term in terms
-        ) and not any(key_columns[0] in scan_tuple.columns for scan_tuple in tuples)
+        # A range membership counts only when the plan carries key ranges (ITL-2245).
+        leading_free = (
+            not any(term.column == key_columns[0] for term in terms)
+            and not any(key_columns[0] in scan_tuple.columns for scan_tuple in tuples)
+            and not (
+                plan.key_ranges is not None
+                and any(
+                    key_columns[0] in (*scan_ranges.by, scan_ranges.column)
+                    for scan_ranges in ranges
+                )
+            )
+        )
         # The bound check names the leading key column, which a projection may
         # leave out: it reads the snapshot's stored schema, taken before projecting.
         stored_schema = reading.found
@@ -2448,7 +2943,7 @@ class SpiralDBTable:
                 assert max_scan_bytes is not None
                 _require_bounded_scan([], max_scan_bytes, key_columns[0], stored_schema)
             yield from self._read_in_pieces(
-                table, reading, terms, tuples, columns, limit=limit
+                table, reading, terms, tuples, columns, ranges=ranges, limit=limit
             )
             return
         has_local = plan.has_local
@@ -2540,6 +3035,7 @@ class SpiralDBTable:
             terms,
             tuples,
             columns,
+            ranges=ranges,
             limit=None if limit is None else limit - delivered,
             after=last_key,
             skip=0 if with_keys else delivered,
@@ -2554,6 +3050,7 @@ class SpiralDBTable:
         tuples: Sequence[_ScanTuple],
         columns: Sequence[str] | None,
         *,
+        ranges: Sequence[_ScanRanges] = (),
         limit: int | None,
         after: Sequence[pa.Scalar[Any]] | None = None,
         skip: int = 0,
@@ -2563,9 +3060,11 @@ class SpiralDBTable:
 
         First one scan of the key columns, with the conditions on key columns applied
         by SpiralDB (``_matching_keys``). The matching keys are then split into pieces
-        (``piece_bounds``: one leading key value, at most the table's piece size), and
-        each piece's full rows read by one scan of its key range, every condition
-        applied as for one scan. All the scans read the one snapshot ``table``.
+        (``piece_bounds``: one leading key value, at most the table's piece size, and,
+        when the key scan's ranges carry a range membership's windows, one window:
+        ITL-2245), and each piece's full rows read by one scan of its key range, every
+        condition applied as for one scan. All the scans read the one snapshot
+        ``table``.
 
         A piece SpiralDB refuses for its budget goes on after its last row handed out,
         halved; the smaller size is kept in the table's mark. Any other failure of a
@@ -2577,6 +3076,7 @@ class SpiralDBTable:
             terms: The read's terms.
             tuples: The read's tuple memberships.
             columns: The columns to read, as for ``scan_batches``.
+            ranges: The read's range memberships (ITL-2245).
             limit: Read at most this many matching rows.
             after: The key of the last row already handed out (of a refused scan),
                 one scalar per key column; the read goes on after it.
@@ -2597,14 +3097,20 @@ class SpiralDBTable:
         key_set = set(key_columns)
         key_terms = [term for term in terms if term.column in key_set]
         key_tuples = [t for t in tuples if key_set.issuperset(t.columns)]
+        key_ranges = [r for r in ranges if key_set.issuperset((*r.by, r.column))]
         # When every condition is on key columns, every matching key is a row read:
         # the key scan may stop at the limit.
-        on_keys_only = len(key_terms) == len(terms) and len(key_tuples) == len(tuples)
-        keys = self._matching_keys(
+        on_keys_only = (
+            len(key_terms) == len(terms)
+            and len(key_tuples) == len(tuples)
+            and len(key_ranges) == len(ranges)
+        )
+        keys, windowed = self._matching_keys(
             table,
             reading,
             key_terms,
             key_tuples,
+            ranges=key_ranges,
             limit=(
                 (None if limit is None else limit + skip)
                 if after is None and on_keys_only
@@ -2614,14 +3120,20 @@ class SpiralDBTable:
         start = 0
         if after is not None:
             start = _key_position(keys, key_columns, after, 0, keys.num_rows) + 1
-        plan = _plan_read(terms, tuples, key_columns, reading, columns, ranged=False)
+        plan = _plan_read(
+            terms, tuples, key_columns, reading, columns, ranges=ranges, ranged=False
+        )
         # The keys as SpiralDB stores them, for the pieces' key bounds.
         bounds = [
             keys.column(column).combine_chunks().cast(found.field(column).type)
             for column in key_columns
         ]
         size = key_planned_piece_rows(self.table_id) or INITIAL_PIECE_ROWS
-        leading = keys.column(key_columns[0])
+        # Pieces split where the leading key value changes and, when the key scan's
+        # ranges carry a range membership's windows, where the keys cross from one
+        # window into the next: a piece's key range then never reads the keys between
+        # two windows (ITL-2245). There one window's keys are contiguous in key order.
+        leading = _piece_groups(keys, key_columns, bounds, windowed, found)
         pending = deque(piece_bounds(leading, start, keys.num_rows, size))
         left = limit
         while pending:
@@ -2706,10 +3218,12 @@ class SpiralDBTable:
         terms: Sequence[_ScanTerm],
         tuples: Sequence[_ScanTuple],
         *,
+        ranges: Sequence[_ScanRanges] = (),
         limit: int | None,
-    ) -> pa.Table:
+    ) -> tuple[pa.Table, _ScanRanges | None]:
         """Return the key columns of the rows that the conditions on key columns admit,
-        in key order: one scan of the key columns alone (ITL-2026).
+        in key order: one scan of the key columns alone (ITL-2026); and the range
+        membership whose windows its key ranges carry, if any (ITL-2245).
 
         A failure other than a budget refusal is retried ``_PIECE_RETRIES`` times.
 
@@ -2718,6 +3232,7 @@ class SpiralDBTable:
             reading: How the snapshot is read (not projected).
             terms: The terms on key columns.
             tuples: The tuple memberships of key columns only.
+            ranges: The range memberships of key columns only, checked exactly.
             limit: Return at most this many keys.
 
         Raises:
@@ -2725,9 +3240,11 @@ class SpiralDBTable:
                 or it keeps failing.
         """
         key_columns = self.key_columns
-        plan = _plan_read(terms, tuples, key_columns, reading, key_columns)
+        plan = _plan_read(
+            terms, tuples, key_columns, reading, key_columns, ranges=ranges
+        )
         if plan.key_ranges == []:
-            return plan.reading.schema.empty_table()
+            return plan.reading.schema.empty_table(), plan.windowed
         qualified = self._connector._qualified(self._table_name)  # pyright: ignore[reportPrivateUsage]  # owns the handle
         failures = 0
         while True:
@@ -2778,7 +3295,10 @@ class SpiralDBTable:
                 finally:
                     reader.close()
             if failure is None:
-                return pa.Table.from_batches(kept, schema=plan.reading.schema)
+                return (
+                    pa.Table.from_batches(kept, schema=plan.reading.schema),
+                    plan.windowed,
+                )
             if is_budget_refusal(failure):
                 raise SpiralDBKeyPlannedReadError(
                     f"SpiralDB table {qualified!r}: even the scan of its key columns "
@@ -2975,7 +3495,7 @@ class _Reading:
         *,
         memberships: Sequence[tuple[str, pa.Array[Any]]] = (),
         equalities: Sequence[tuple[str, object]] = (),
-        tuples: Sequence[_TupleCheck] = (),
+        tuples: Sequence[_RowCheck] = (),
         limit: int | None = None,
     ) -> pa.RecordBatch:
         """Check layout, filter and limit the batch, then validate the returned rows.
@@ -2984,7 +3504,8 @@ class _Reading:
             batch: A batch as returned by the SDK.
             memberships: Local membership conditions and their Arrow value sets.
             equalities: Local equality conditions and their literals.
-            tuples: What remains of the tuple memberships (ITL-2242).
+            tuples: What remains of the tuple memberships (ITL-2242), and the range
+                memberships (ITL-2245).
             limit: The remaining number of matching rows to return.
 
         Raises:

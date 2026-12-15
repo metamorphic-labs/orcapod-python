@@ -30,6 +30,7 @@ from collections.abc import Sequence
 from datetime import date, datetime, timezone
 from typing import Any, TypeAlias
 
+import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 
@@ -41,11 +42,12 @@ from orcapod.types.condition import (
     FieldPath,
     Negation,
     Node,
+    RangeMembership,
     Term,
     TupleMembership,
     check_condition,
 )
-from orcapod.utils import arrow_utils
+from orcapod.utils import arrow_utils, range_windows
 from orcapod.utils.datetime_utils import instant_microseconds
 
 
@@ -242,21 +244,24 @@ def _tuple_membership_key(
     return values.cast(set_type), wanted
 
 
-def _tuple_membership_mask(table: pa.Table, node: TupleMembership) -> _Values:
-    """Return where the columns of ``node`` together are one of its tuples (ITL-2254).
+def _prefix_codes(
+    table: pa.Table,
+    paths: Sequence[FieldPath],
+    rows: Sequence[Sequence[object]],
+) -> tuple[_Values, _Values]:
+    """Return each table row's code for its values of ``paths``, and each wanted row's.
 
-    Never a combination of one tuple's value in a column with another's in the next:
-    each row's values are coded column by column (the index among the wanted values of
+    Each row's values are coded column by column (the index among the wanted values of
     each column, folded into one code per column prefix, renumbered at each step so a
-    code never outgrows the number of wanted tuples) and the code looked up among the
-    wanted tuples' codes. Values compare as ``Filter`` compares them (``0.0`` equals
-    ``-0.0``); a null in any of the columns is no match (``False``).
+    code never outgrows the number of wanted rows); a null, or a value no wanted row
+    holds, gives a null code. Values compare as ``Filter`` compares them (``0.0`` equals
+    ``-0.0``).
     """
     code: _Values = None
     wanted_code: _Values = None
-    for index, path in enumerate(node.paths):
+    for index, path in enumerate(paths):
         values = _compute_form(_resolve(table, path))
-        scalars = [_literal_scalar(values.type, row[index]) for row in node.rows]
+        scalars = [_literal_scalar(values.type, row[index]) for row in rows]
         column, wanted = _tuple_membership_key(values, scalars)
         distinct = pc.unique(wanted)
         row_index = pc.index_in(column, value_set=distinct).cast(pa.int64())
@@ -270,6 +275,59 @@ def _tuple_membership_mask(table: pa.Table, node: TupleMembership) -> _Values:
         wanted_code = pc.index_in(wanted_combined, value_set=stage).cast(pa.int64())
         combined = pc.add(pc.multiply(code, width), row_index)
         code = pc.index_in(combined, value_set=stage).cast(pa.int64())
+    return code, wanted_code
+
+
+def _range_membership_mask(table: pa.Table, node: RangeMembership) -> _Values:
+    """Return where a row's value lies in a window of its prefix (ITL-2245).
+
+    The prefix is coded as a tuple membership codes its tuples
+    (``_prefix_codes``); the ranged column is compared by its stored order value (an
+    integer, a date or timestamp count: ``range_windows``). A null is in no window
+    (``False``).
+    """
+    groups = range_windows.windows_by_prefix(node)
+    values = _resolve(table, node.path)
+    if isinstance(values, pa.ChunkedArray):
+        values = values.combine_chunks()
+    arrow_type = values.type
+    ordered, valid = range_windows.order_values(values)
+    windows = [
+        (
+            range_windows.bound_values(lows, arrow_type),
+            range_windows.bound_values(highs, arrow_type),
+        )
+        for _, lows, highs in groups
+    ]
+    if node.by:
+        code, wanted_code = _prefix_codes(
+            table, node.by, [prefix for prefix, _, _ in groups]
+        )
+        # The prefixes are distinct, so a wanted code's index is its prefix's.
+        found: _Values = pc.fill_null(
+            pc.index_in(code, value_set=wanted_code).cast(pa.int64()),
+            pa.scalar(-1, type=pa.int64()),
+        )
+        prefix = found.to_numpy(zero_copy_only=False)
+    else:
+        prefix = np.zeros(len(ordered), dtype=np.int64)
+    mask = range_windows.window_mask(
+        np.asarray(prefix, dtype=np.int64), ordered, valid, windows, node.closed
+    )
+    return pa.chunked_array([pa.array(mask, type=pa.bool_())])
+
+
+def _tuple_membership_mask(table: pa.Table, node: TupleMembership) -> _Values:
+    """Return where the columns of ``node`` together are one of its tuples (ITL-2254).
+
+    Never a combination of one tuple's value in a column with another's in the next:
+    each row's values are coded column by column (the index among the wanted values of
+    each column, folded into one code per column prefix, renumbered at each step so a
+    code never outgrows the number of wanted tuples) and the code looked up among the
+    wanted tuples' codes. Values compare as ``Filter`` compares them (``0.0`` equals
+    ``-0.0``); a null in any of the columns is no match (``False``).
+    """
+    code, wanted_code = _prefix_codes(table, node.paths, node.rows)
     return pc.fill_null(
         pc.is_in(code, value_set=wanted_code), pa.scalar(False, type=pa.bool_())
     )
@@ -284,6 +342,9 @@ def _node_mask(table: pa.Table, node: Node) -> _Values:
         # Only a source's restriction reaches here: check_filter_condition refuses a
         # tuple membership first (ITL-2242).
         return _tuple_membership_mask(table, node)
+    if isinstance(node, RangeMembership):
+        # Only a source's restriction reaches here: check_filter_condition refuses it.
+        return _range_membership_mask(table, node)
     if not node.children:
         # An empty AND holds everywhere; an empty OR nowhere.
         return pa.chunked_array(
