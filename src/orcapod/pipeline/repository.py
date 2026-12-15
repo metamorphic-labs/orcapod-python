@@ -678,12 +678,18 @@ class PipelineRepository:
         Used where ``publish`` returns the latest publication without writing, whose
         metadata row carries no saved document: it is read here, and only when a
         validator is given (see ``_validate_if_other``).
+
+        Raises:
+            RuntimeError: If the publication is listed but its document cannot be
+                read, so the validator cannot check it.
         """
         if validator is None:
             return
         rows = self._publication_rows(name, version)
         if rows is None or not rows.num_rows:
-            return
+            # Listed, yet its document cannot be read: it cannot be checked, so it is
+            # not returned unchecked.
+            raise _unreadable_publication(name, version)
         _validate_if_other(validator, candidate, cast(str, rows[_SAVED_JOB][0].as_py()))
 
     def _write_publication(

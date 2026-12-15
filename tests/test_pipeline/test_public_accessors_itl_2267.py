@@ -740,3 +740,36 @@ def test_a_load_only_run_leaves_the_invocation_log_unchanged() -> None:
         assert after[path] is not None and table is not None
         assert after[path].equals(table), path
     assert sorted(DELIVERED) == [2, 3]
+
+
+class _HidingDatabase(InMemoryArrowDatabase):
+    """An in-memory database whose record lookups can be made to find nothing."""
+
+    def __init__(self) -> None:
+        """Start with lookups working."""
+        super().__init__()
+        self.hide_records: bool = False
+
+    def get_record_by_id(self, *args: Any, **kwargs: Any) -> Any:  # noqa: ANN401 -- passes the base method's arguments and result through
+        """Find nothing while ``hide_records`` is set; otherwise read as the base."""
+        if self.hide_records:
+            return None
+        return super().get_record_by_id(*args, **kwargs)
+
+
+def test_an_unreadable_equivalent_publication_is_not_returned_unchecked() -> None:
+    """A listed publication whose document cannot be read is refused, not returned.
+
+    With a validator, a republish of an equivalent job must check the stored
+    document; when it cannot be read, the publish raises instead.
+    """
+    store = _HidingDatabase()
+    repository = PipelineRepository(store)
+    job = _job(InMemoryArrowDatabase())
+    _ = repository.publish(job, NAME)
+    _ = job.run()
+    store.hide_records = True
+    with pytest.raises(RuntimeError, match="cannot be read"):
+        _ = repository.publish(job, NAME, validator=_ignore)
+    # Without a validator nothing needs reading: the publication is returned.
+    assert repository.publish(job, NAME).version == 1
