@@ -98,6 +98,12 @@ RULES = {
     "scan of the key columns alone, a filter on key columns and a narrow key range read "
     "(spiral-sdk 0.16.80, December 13, 2026, ITL-2026; modelled by "
     "fragment_row_budget)",
+    "planning-budget": "a scan whose plan needs too many key ranges (about 50, from its "
+    "key ranges or a filter of key values) is refused by KeyedTable.scan() itself, "
+    "before any batch, key-only scans included: a SpiralError 'Scandal:BudgetExceeded "
+    "(message: the Keyed scan work needs more than the request's memory budget of "
+    "<bytes>)', with no 'External error: ' prefix and no cause (spiral-sdk 0.16.82, "
+    "December 15, 2026, ITL-2319; modelled by key_range_budget)",
     "list": "the documented listing filters a dataset and pages; a page can be empty "
     "(documented, not seen)",
     "table-metadata": "spiral-sdk 0.16.78 (November 26, 2026): get_metadata and "
@@ -131,6 +137,12 @@ _BUDGET_REFUSAL = (
     "request's memory budget of 512 MiB))"
 )
 """The service's refusal of a read request above its budget (``budget``)."""
+
+_PLANNING_REFUSAL = (
+    "Scandal:BudgetExceeded (message: the Keyed scan work needs more than the "
+    "request's memory budget of 536870912)"
+)
+"""The service's refusal of a scan at planning (``planning-budget``)."""
 
 
 def _refuse(message: str) -> SpiralError:
@@ -173,6 +185,8 @@ class ScanRecord:
 
 # Every scan of a user's table read in this process, oldest first. Tests clear and read it.
 scan_log: list[ScanRecord] = []
+# The planned key ranges of every scan refused at planning (``planning-budget``).
+planning_refusals: list[int] = []
 # Every count: a scan of some columns only.
 count_log: list[ScanRecord] = []
 # Every read of a schema table's rows.
@@ -188,6 +202,11 @@ split_estimates: list[int | None] | None = None
 # columns. A key written by three writes counts three times. A scan of key columns
 # only is never refused (ITL-2026).
 fragment_row_budget: int | None = None
+# The most key ranges a scan may plan before SpiralDB refuses it at planning
+# (``planning-budget``), or ``None`` for no such budget. A scan plans its key ranges, or
+# one range without them, or, when more, the values its filter's disjunctions compare
+# with one key column (``_planned_key_ranges``).
+key_range_budget: int | None = None
 # How many batches a refused scan hands out before the refusal (``budget``).
 refuse_after_batches = 1
 # Rows per batch a scan hands out (the service's batches follow its stored fragments).
@@ -1033,6 +1052,40 @@ def or_(left: FakePredicate, right: FakePredicate) -> FakePredicate:
     return FakePredicate((), ((left, right),))
 
 
+def _key_values_compared(predicate: FakePredicate, keys: Sequence[str]) -> int:
+    """Return the most equalities of one key column that a disjunction of
+    ``predicate`` holds, at any depth (``planning-budget``)."""
+    most = 0
+    for left, right in predicate.disjunctions:
+        counts: dict[str, int] = {}
+        for branch in (left, right):
+            for name, _, op in _flattened_terms(branch):
+                if op == "==" and name in keys:
+                    counts[name] = counts.get(name, 0) + 1
+        most = max(most, *counts.values(), 0)
+    return most
+
+
+def _flattened_terms(predicate: FakePredicate) -> list[tuple[str, _Literal, str]]:
+    """Return every comparison of ``predicate``, at every depth."""
+    terms = list(predicate.terms)
+    for left, right in predicate.disjunctions:
+        terms += _flattened_terms(left) + _flattened_terms(right)
+    return terms
+
+
+def _planned_key_ranges(
+    key_ranges: Sequence[FakeKeyRange] | None,
+    filter: FakePredicate | None,
+    keys: Sequence[str],
+) -> int:
+    """Return the key ranges a scan plans (``planning-budget``): its key ranges (one
+    without them), or the values its filter compares with one key column, if more."""
+    given = 1 if key_ranges is None else len(key_ranges)
+    compared = 0 if filter is None else _key_values_compared(filter, keys)
+    return max(given, compared)
+
+
 def _only_keys(predicate: FakePredicate, keys: Sequence[str]) -> bool:
     """Return whether every comparison of ``predicate``, at every depth, is on a key
     column."""
@@ -1253,7 +1306,11 @@ class FakeKeyedTable:
         key_ranges: Sequence[FakeKeyRange] | None = None,
     ) -> FakeScan:
         """Plan a scan (``rows``, ``literal``, ``float-eq``, ``float-order``,
-        ``key-range``)."""
+        ``key-range``, ``planning-budget``)."""
+        planned = _planned_key_ranges(key_ranges, filter, self.key_columns)
+        if key_range_budget is not None and planned > key_range_budget:
+            planning_refusals.append(planned)
+            raise SpiralError(_PLANNING_REFUSAL)
         rows = self._store.read(self.resource_id, self._version)
         ranged = (
             None
@@ -1643,6 +1700,7 @@ def install(root: Path | str):
     clear_entry_cache()
     forget_trusted_services()
     forget_key_planned_tables()
+    planning_refusals.clear()
     try:
         with (
             patch.dict(os.environ, {_ROOT_ENV: str(root)}),
@@ -1665,6 +1723,7 @@ def install(root: Path | str):
         clear_entry_cache()
         forget_trusted_services()
         forget_key_planned_tables()
+        planning_refusals.clear()
 
 
 def migrate(

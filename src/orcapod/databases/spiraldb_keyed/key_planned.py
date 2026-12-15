@@ -3,14 +3,16 @@
 SpiralDB answers each read request within a memory budget. A keyed table written in
 many writes over overlapping keys can need more than that budget for one scan of its
 wide columns: SpiralDB then refuses the read (``Scandal:BudgetExceeded``), often after
-handing out some rows. A read of the key columns alone stays far below the budget, and
-so does a read of a few keys' full rows.
+handing out some rows, or before any row while it plans a scan of many key ranges
+(ITL-2319). A read of the key columns alone stays far below the budget, and so does a
+read of a few keys' full rows.
 
 ``SpiralDBTable.scan_batches`` reads a table with one scan first. When SpiralDB refuses
 it for its budget, the table is marked here, and that read and every later read of the
 table in this process (but a read of key columns only) take the key-planned path: one scan of the key columns that match
 the restriction's key-column conditions, then the full rows read piece by piece, each
-piece a key range of matching keys, in key order. A refused piece is halved. The mark
+piece a key range of matching keys, in key order. A refused piece is halved, and a
+refused key scan is split by its key ranges (ITL-2319). The mark
 holds the piece size last known to read, so a later read starts at it.
 
 The mark is about how the table is stored, so it is kept by SpiralDB table id (stable
@@ -21,6 +23,7 @@ process. It is in no hash, identity, config or saved job.
 from __future__ import annotations
 
 import os
+import re
 from threading import Lock
 from typing import Any, cast
 
@@ -30,8 +33,17 @@ import pyarrow.compute as pc
 INITIAL_PIECE_ROWS = 1_024
 """The most keys a piece holds before any piece of its table was refused."""
 
-_BUDGET_REFUSAL = "Scandal:BudgetExceeded"
-"""The text of SpiralDB's refusal of a read request above its memory budget."""
+_READ_REFUSAL_PREFIX = "External error: "
+"""How the text of SpiralDB's refusal during a read starts: Arrow's stream reader
+raises it (``ArrowInvalid``) for the producer's error (ITL-2319)."""
+
+_REFUSAL_ENVELOPE = re.compile(r"\bScandal:BudgetExceeded \(message: ")
+"""SpiralDB's refusal envelope, searched anywhere in the text: a refusal during a read
+can be nested in another envelope (``External error: Scandal:Internal (message: ...
+Producer error: External error: Scandal:BudgetExceeded (message: ...))``), and the
+refusal at planning is the envelope itself (``Scandal:BudgetExceeded (message: the
+Keyed scan work needs more than the request's memory budget of ...)``, spiral-sdk
+0.16.82)."""
 
 _lock = Lock()
 _piece_rows: dict[str, int] = {}
@@ -52,30 +64,40 @@ if hasattr(os, "register_at_fork"):
     os.register_at_fork(after_in_child=_forget_in_child)
 
 
-def is_budget_refusal(error: BaseException) -> bool:
+def is_budget_refusal(error: BaseException, sdk_error: type[BaseException]) -> bool:
     """Return whether ``error``, or an error it was raised from, is SpiralDB's refusal of
     a read request above its memory budget.
 
-    The refusal reaches the client as an Arrow stream error (``ArrowInvalid``) or a
-    ``SpiralError`` whose message holds ``Scandal:BudgetExceeded``; spiral-sdk has no
-    class of its own for it.
+    The refusal reaches the client in one of two shapes (ITL-2319), and nothing else is
+    one, whatever its text quotes (a cast error on a value that holds the refusal's
+    text is not):
+
+    - during the read, an Arrow stream error (``pyarrow.ArrowInvalid``) whose text
+      starts ``External error: `` and holds ``Scandal:BudgetExceeded (message: ``;
+    - while SpiralDB plans the scan, before any batch, spiral-sdk's own error
+      (``sdk_error``), raised by the scan call itself, whose text holds
+      ``Scandal:BudgetExceeded (message: ``.
 
     An error whose text cannot be formed (its ``__str__`` raises) is not a refusal: the
     question never replaces the error being handled.
 
     Args:
         error: The error a read raised.
+        sdk_error: spiral-sdk's error class (``spiral.SpiralError``).
     """
     seen: set[int] = set()
     current: BaseException | None = error
     while current is not None and id(current) not in seen:
         seen.add(id(current))
-        try:
-            text = str(current)
-        except Exception:  # noqa: BLE001  # an unprintable error is not a refusal
-            text = ""
-        if _BUDGET_REFUSAL in text:
-            return True
+        if isinstance(current, (pa.ArrowInvalid, sdk_error)):
+            try:
+                text = str(current)
+            except Exception:  # noqa: BLE001  # an unprintable error is not a refusal
+                text = ""
+            if _REFUSAL_ENVELOPE.search(text) is not None and (
+                isinstance(current, sdk_error) or text.startswith(_READ_REFUSAL_PREFIX)
+            ):
+                return True
         current = current.__cause__ or current.__context__
     return False
 
