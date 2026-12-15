@@ -4152,6 +4152,14 @@ class SpiralDBKeyedConnector:
         Every version is read with the one recorded schema, so a version written before
         the change (``asof``) is refused after it, as before.
 
+        Keep one writer of the dataset's schema table at a time (this call,
+        ``SpiralDBTableSource.create``, the migration script): writers in one process
+        are serialized, writers in several processes are not. After its write, the
+        call reads the schema table again and raises when it is no longer complete or
+        does not hold the row just written, as when another writer wrote it at the same
+        time; every read of the dataset is then refused, and no supported step repairs
+        it yet (ITL-2326).
+
         Args:
             table_name: Plain table name (no dataset prefix).
 
@@ -4164,7 +4172,9 @@ class SpiralDBKeyedConnector:
             TableSchemaError: If the dataset's schema table is missing, cannot be read
                 or is not complete; if the table has no row in it; if the row is of
                 another table name (the table was renamed) or of other key columns; or
-                if a recorded column was removed, retyped, re-encoded or reordered.
+                if a recorded column was removed, retyped, re-encoded or reordered;
+                or if, after the write, the schema table is not complete or holds
+                another row for the table (another writer at the same time).
             ValueError: If the name is the reserved schema table, or this connector is
                 writable.
             RuntimeError: If this connector is closed.
@@ -4240,7 +4250,40 @@ class SpiralDBKeyedConnector:
                 _ = registry.append(
                     pa.Table.from_pylist(values, schema=schema_table.ROW_SCHEMA)
                 )
+            with _about_table(qualified):
+                self._require_recorded(record)
         return added
+
+    def _require_recorded(self, record: schema_table.SchemaRow) -> None:
+        """Read the schema table again and require it complete, with ``record`` in it.
+
+        Raises:
+            TableSchemaError: If it is not complete or holds another row for the table:
+                another writer wrote it at the same time.
+        """
+        project, dataset = self._project_id, self._dataset
+        registry = _open_keyed_table(
+            self._client, project, dataset, SCHEMA_TABLE, self._health
+        )
+        concurrent = (
+            f"after this write, {SCHEMA_TABLE} %s: another writer wrote it at the "
+            "same time. Every read of the dataset is refused until its rows and "
+            "completion marker fit again; no supported step repairs this yet "
+            "(ITL-2326). Keep one writer of a dataset's schema table at a time"
+        )
+        if registry is None:
+            raise TableSchemaError(concurrent % "is gone")
+        try:
+            with self._service_call("read", SCHEMA_TABLE):
+                records, _ = schema_table.read_complete_snapshot(
+                    registry, project, dataset
+                )
+        except TableSchemaError as exc:
+            raise TableSchemaError(
+                concurrent % f"is not complete ({exc.reason})"
+            ) from exc
+        if records.get(record.table_id) != record:
+            raise TableSchemaError(concurrent % "holds another row for this table")
 
     def get_table_names(self) -> list[str]:
         """Return all table names in this connector's dataset, sorted alphabetically.

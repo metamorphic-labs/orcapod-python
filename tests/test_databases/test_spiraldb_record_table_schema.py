@@ -60,12 +60,14 @@ def _stored_rows() -> dict[str, dict[str, Any]]:
 
 
 def _schema_table_version() -> int:
+    """Return the latest version of the schema table."""
     return int(
         fake.FakeClient().keyed_table("p", "default", st.SCHEMA_TABLE).version_id
     )
 
 
 def _table_id(name: str) -> str:
+    """Return SpiralDB's id of the table ``name``."""
     return fake.ExternalProject("p").table(f"default.{name}").table_id
 
 
@@ -96,6 +98,7 @@ def _rewrite_row(name: str, **change: Any) -> None:
 
 
 def _recorded(name: str) -> st.SchemaRow:
+    """Return the stored row of the table ``name``."""
     rows, _ = st.read_rows(_stored_rows().values())
     return rows[_table_id(name)]
 
@@ -116,6 +119,8 @@ _ADDED = {
 def test_added_columns_are_recorded_in_the_tables_order(
     project: Any, name: str, order: tuple[str, ...]
 ) -> None:
+    """Added columns in several positions and orders: recorded in the table's order,
+    with the recorded flags kept and the added columns nullable."""
     _add_columns(project, name, **{c: _ADDED[c] for c in order})
     connector = SpiralDBKeyedConnector("p")
     with pytest.raises(TableSchemaError, match="in the table but not recorded"):
@@ -149,6 +154,7 @@ def test_added_columns_are_recorded_in_the_tables_order(
 
 
 def test_columns_added_in_two_steps_are_recorded_after_each(project: Any) -> None:
+    """A column added after an earlier record is recorded by a second call."""
     connector = SpiralDBKeyedConnector("p")
     _add_columns(project, "units", z=_ADDED["z"])
     assert connector.record_table_schema("units") == ["z"]
@@ -160,6 +166,7 @@ def test_columns_added_in_two_steps_are_recorded_after_each(project: Any) -> Non
 
 
 def test_a_row_of_service_nullability_stays_so(tmp_path: Path) -> None:
+    """A row recorded as SpiralDB reports it keeps ``FROM_SERVICE``."""
     with fake.install(tmp_path / "spiral"):
         made = fake.ExternalProject("p")
         made.create_table("default.units", key_schema=[("k", pa.large_string())]).write(
@@ -179,6 +186,7 @@ def test_a_row_of_service_nullability_stays_so(tmp_path: Path) -> None:
 
 
 def test_nothing_is_written_when_the_columns_match(project: Any) -> None:
+    """A table with exactly its recorded columns: the call writes nothing."""
     before, version = _stored_rows(), _schema_table_version()
     assert SpiralDBKeyedConnector("p").record_table_schema("units") == []
     assert _schema_table_version() == version
@@ -186,6 +194,8 @@ def test_nothing_is_written_when_the_columns_match(project: Any) -> None:
 
 
 def test_other_rows_are_untouched_and_the_marker_fits(project: Any) -> None:
+    """Other tables' rows stay byte-identical, the marker fits, a fresh connector
+    reads the dataset, and another changed table is refused until recorded too."""
     _add_columns(project, "units", c=_ADDED["c"], z=_ADDED["z"])
     _add_columns(project, "trials", z=_ADDED["z"])
     before = _stored_rows()
@@ -226,6 +236,7 @@ def test_a_version_written_before_the_change_is_refused_after_it(
 
 
 def test_opening_a_changed_table_records_nothing(project: Any) -> None:
+    """No automatic re-record: opening refuses and leaves the schema table as is."""
     _add_columns(project, "units", c=_ADDED["c"])
     before = _stored_rows()
     for read in (
@@ -308,6 +319,9 @@ _REFUSALS: dict[str, tuple[Any, str]] = {
 
 @pytest.mark.parametrize("case", sorted(_REFUSALS))
 def test_a_change_other_than_added_columns_is_refused(project: Any, case: str) -> None:
+    """The table gains a column (a real change of the table); the setup then edits
+    only its recorded row or the marker, so that the table differs from the row in
+    one way other than added columns. Nothing is written."""
     damage, message = _REFUSALS[case]
     _add_columns(project, "units", c=_ADDED["c"])
     damage()
@@ -319,6 +333,7 @@ def test_a_change_other_than_added_columns_is_refused(project: Any, case: str) -
 
 
 def test_a_table_without_a_row_is_refused(project: Any) -> None:
+    """A table another program made in a recorded dataset has no row: refused."""
     project.create_table("default.loose", key_schema=[("k", pa.large_string())]).write(
         pa.table({"k": ["a"], "v": [1]})
     )
@@ -329,6 +344,7 @@ def test_a_table_without_a_row_is_refused(project: Any) -> None:
 
 
 def test_a_dataset_without_a_schema_table_is_refused(tmp_path: Path) -> None:
+    """A dataset with no schema table: refused, and none is created."""
     with fake.install(tmp_path / "spiral"):
         made = fake.ExternalProject("p")
         made.create_table("default.units", key_schema=[("k", pa.large_string())]).write(
@@ -341,6 +357,7 @@ def test_a_dataset_without_a_schema_table_is_refused(tmp_path: Path) -> None:
 
 
 def test_connectors_and_names_that_cannot_record_are_refused(project: Any) -> None:
+    """A writable or closed connector, the reserved name and a missing table."""
     _add_columns(project, "units", c=_ADDED["c"])
     before = _stored_rows()
     writable = SpiralDBKeyedConnector("p", writable=True)
@@ -357,3 +374,45 @@ def test_connectors_and_names_that_cannot_record_are_refused(project: Any) -> No
     with pytest.raises(SpiralDBTableNotFoundError):
         connector.record_table_schema("missing")
     assert _stored_rows() == before
+
+
+def test_a_concurrent_writer_is_reported_at_the_write(
+    project: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Review finding (CodeRabbit, PR 784, major): another process records another
+    table between this call's read and its write; the call raises at once instead of
+    returning, naming ITL-2326."""
+    _add_columns(project, "units", c=_ADDED["c"])
+    _add_columns(project, "trials", z=_ADDED["z"])
+    read = st.read_complete_snapshot
+    calls: list[int] = []
+
+    def read_then_another_writer(table: Any, *args: Any) -> Any:
+        got = read(table, *args)
+        if not calls:
+            calls.append(1)
+            # Another process read the same complete table and writes its own row
+            # for "trials" and a marker over what it read, before this call writes.
+            rows, marker = st.read_rows(_stored_rows().values())
+            assert marker is not None
+            trials = rows[_table_id("trials")]
+            reported = fake.FakeClient().keyed_table("p", "default", "trials").schema()
+            schema, _ = st.schema_with_added_columns(trials.schema, reported)
+            rows[trials.table_id] = replace(
+                trials, schema_bytes=schema.serialize().to_pybytes()
+            )
+            scope = st.Scope("p", "default", str(marker["plan_digest"]))
+            fake.FakeClient().keyed_table("p", "default", st.SCHEMA_TABLE).append(
+                pa.Table.from_pylist(
+                    [
+                        rows[trials.table_id].stored(),
+                        st.marker_values(scope, rows.values()),
+                    ],
+                    schema=st.ROW_SCHEMA,
+                )
+            )
+        return got
+
+    monkeypatch.setattr(st, "read_complete_snapshot", read_then_another_writer)
+    with pytest.raises(TableSchemaError, match="another writer.*ITL-2326"):
+        SpiralDBKeyedConnector("p").record_table_schema("units")

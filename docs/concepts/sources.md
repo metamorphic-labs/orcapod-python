@@ -1428,7 +1428,12 @@ change, a renamed table, a table with no row (a table gets one when
 `SpiralDBTableSource.create` makes it, or when its dataset is migrated) and a record that is
 not complete are refused with `TableSchemaError`, and nothing is written. The one recorded
 schema still reads every version, so a version written before the change (`asof=`) is
-refused after it.
+refused after it. Keep one writer of a dataset's schema table at a time (this call,
+`SpiralDBTableSource.create`, the migration script): writers in one process wait for each
+other, writers in several processes do not. After writing, the call reads the schema table
+again and raises `TableSchemaError` if another writer broke its completion marker at the
+same time; the dataset is then refused until its rows and marker fit again, and no
+supported step repairs that yet.
 
 The schema is part of a source's `pipeline_hash` and `content_hash`. So a table that becomes
 recorded with non-nullable columns gets other hashes, as do the nodes built on it: they compute
