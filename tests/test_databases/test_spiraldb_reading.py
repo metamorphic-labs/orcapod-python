@@ -240,6 +240,10 @@ def test_a_key_planned_read_checks_nullability_after_remaining_limit(
     # Compared here (too many values to push), on a value column: the key scan reads
     # both keys, and one piece (one leading value) holds both rows.
     condition = col("w").is_in([7, *range(1_000, 1_513)])
+    # Only this read's scans: the logs are module globals that other tests on the same
+    # worker may have left entries in.
+    fake.count_log.clear()
+    fake.scan_log.clear()
     with SpiralDBKeyedConnector("p") as connector:
         read = pa.Table.from_batches(
             connector.scan_batches("nulls", where=condition, limit=1)

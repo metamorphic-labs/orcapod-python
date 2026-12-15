@@ -119,6 +119,7 @@ from orcapod.types.condition import (
     check_restriction,
     col,
     cols,
+    restriction_form,
     where_condition,
 )
 from orcapod.utils import arrow_utils
@@ -477,10 +478,14 @@ class SpiralDBTableSource(RootSource):
             check_float_equalities((where,), memberships_only=True)
         except TypeError as exc:
             raise TypeError(f"{location}, table {table_name!r}: {exc}") from exc
-        if isinstance(where, Condition):
-            requested = where
-        else:
-            requested = where_condition(where) if where else Condition()
+        try:
+            if isinstance(where, Condition):
+                # An or of ranges becomes col(c).in_ranges, as in where() (ITL-2245).
+                requested = restriction_form(where)
+            else:
+                requested = where_condition(where) if where else Condition()
+        except (TypeError, ValueError) as exc:
+            raise type(exc)(f"{location}, table {table_name!r}: {exc}") from exc
         if restriction_defines_source and requested.is_empty and limit is None:
             raise ValueError(
                 "restriction_defines_source=True needs where= or limit=: there is no "
