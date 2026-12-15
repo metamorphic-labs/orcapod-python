@@ -1023,3 +1023,28 @@ class TestNarrowingCost:
         assert one_piece_per_key == one_piece_per_leading_value
         # Built for the read, once per column of the tuple membership; never per piece.
         assert one_piece_per_key <= 2 * len(("version", "probe"))
+
+    def test_a_piece_looks_up_its_own_keys_only(self, project, monkeypatch):
+        # A membership of 2,002 units, of which the table holds two: each piece of one
+        # key looks up its one unit, never the membership's other values.
+        mark_key_planned(project.table_id, 1)
+        original = connector_module._index  # pyright: ignore[reportPrivateUsage]  # the test is about it
+        lookups: list[int] = []
+
+        class Counting(dict[object, list[int]]):
+            def get(self, key: object, default: Any = None) -> Any:
+                lookups.append(cast("int", key))
+                return super().get(key, default)
+
+        monkeypatch.setattr(
+            connector_module,
+            "_index",
+            lambda values: Counting(original(values)),
+        )
+        units = [1, 3, *range(100, 2_100)]
+
+        table = _source().where(col("unit").is_in(units)).as_table()
+
+        assert _keys(table) == [(h, p, u) for h, p, u in _all_keys() if u in (1, 3)]
+        # One lookup per piece: the unit of its one key.
+        assert sorted(lookups) == sorted(u for _, _, u in _keys(table))
