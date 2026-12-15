@@ -10,7 +10,9 @@ One row per table, keyed by SpiralDB's immutable id of the table; the name is ch
 row's ``schema`` is the Arrow schema the table is read with (IPC bytes), and ``nullability``
 says where its flags come from: a nullability record (``record``), or the service, for a
 table that had none (``service``). One schema per table: a snapshot whose columns differ
-from it, also an older version, is refused.
+from it, also an older version, is refused. Opening a table never changes its row; after
+columns were added to a table on purpose, ``SpiralDBKeyedConnector.record_table_schema``
+records them (``schema_with_added_columns``, ITL-2325).
 
 The last row written is the completion marker, under the key ``__complete__``: how many
 table rows there are and a digest of them. Rows without a marker that fits them are an
@@ -168,6 +170,69 @@ def _field_in_storage_order(
             return declared.with_type(pa.list_(item, wanted.list_size))
         return declared.with_type(pa.large_list(item))
     return declared
+
+
+def schema_with_added_columns(
+    recorded: pa.Schema, found: pa.Schema
+) -> tuple[pa.Schema, list[str]]:
+    """Return a recorded schema with the columns a table gained since, and their names.
+
+    Only added columns are accepted (ITL-2325): every recorded column is in the table
+    under its name, with its compared type and Vortex encoding metadata, in the same
+    relative order. The result keeps each recorded field as it is recorded (flags and
+    metadata) and the recorded schema metadata; an added column is the field SpiralDB
+    reports, in its large variant, so its nullability is the service's. Its columns are
+    in the table's order.
+
+    Args:
+        recorded: The schema in the table's row.
+        found: The table's schema as SpiralDB reports it.
+
+    Returns:
+        The schema to record, and the added columns in the table's order (empty when
+        the table has exactly the recorded columns).
+
+    Raises:
+        TableSchemaError: If a recorded column was removed, or its type or Vortex
+            encoding metadata changed, or the recorded columns are in another order.
+    """
+    have = {f.name: f for f in found}
+    if missing := [name for name in recorded.names if name not in have]:
+        raise TableSchemaError(
+            f"recorded columns {missing} are not in the table: only added columns are "
+            "recorded again"
+        )
+    for field in recorded:
+        reported = have[field.name]
+        if _compared_type(reported.type) != _compared_type(field.type):
+            raise TableSchemaError(
+                f"column {field.name!r} is {reported.type} in the table and "
+                f"{field.type} in the row: only added columns are recorded again"
+            )
+        if tuple(vortex_encodings(reported)) != tuple(vortex_encodings(field)):
+            raise TableSchemaError(
+                f"the Vortex encoding metadata of column {field.name!r} differs from its "
+                "row: only added columns are recorded again"
+            )
+    names = set(recorded.names)
+    kept_order = [name for name in found.names if name in names]
+    if kept_order != recorded.names:
+        raise TableSchemaError(
+            f"the table has the recorded columns in order {kept_order}, the row "
+            f"{recorded.names}: only added columns are recorded again"
+        )
+    added = [name for name in found.names if name not in names]
+    schema = pa.schema(
+        [
+            recorded.field(f.name)
+            if f.name in names
+            else f.with_type(
+                arrow_utils.normalize_to_large_types(f.type, keep_null=True)
+            )
+            for f in found
+        ]
+    ).with_metadata(recorded.metadata)
+    return schema, added
 
 
 def nullable_paths(schema: pa.Schema) -> list[ColumnPath]:

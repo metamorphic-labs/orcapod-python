@@ -1403,6 +1403,33 @@ every depth and metadata. The name is reserved, and listings leave it out.
 - **Joins are type strict.** A key column that is `T` in a recorded table and `T | None` in one
   that is not is an error, not a conversion.
 
+**An intended column change.** Opening a table never records its schema. When a table
+gains columns on purpose outside Orcapod (a program writes it with the SpiralDB SDK
+directly), every read of it is refused (`in the table but not recorded: [...]`) until its
+row is recorded again, explicitly, through a plain (not writable) connector:
+
+<!-- docs-test: skip -->
+```python
+from orcapod.databases import SpiralDBKeyedConnector
+
+with SpiralDBKeyedConnector("my-project-123456", dataset="default") as connector:
+    added = connector.record_table_schema("units")  # e.g. ["quality"]
+```
+
+`record_table_schema` accepts only added columns: every recorded column must still be in the
+table with its type and Vortex encoding, in the same relative order, and the key columns and
+the table's name must be those of its row. The recorded columns keep their nullability and
+metadata; an added column is recorded as SpiralDB reports it, nullable (`T | None`), so the
+table's schema, and with it the hashes of its sources, change, as for any other change of a
+source's schema. It writes the table's new row and a completion marker that fits every row,
+and leaves the other tables' rows as they are. When the columns already match it writes
+nothing and returns an empty list. A removed, retyped, re-encoded or reordered column, a key
+change, a renamed table, a table with no row (a table gets one when
+`SpiralDBTableSource.create` makes it, or when its dataset is migrated) and a record that is
+not complete are refused with `TableSchemaError`, and nothing is written. The one recorded
+schema still reads every version, so a version written before the change (`asof=`) is
+refused after it.
+
 The schema is part of a source's `pipeline_hash` and `content_hash`. So a table that becomes
 recorded with non-nullable columns gets other hashes, as do the nodes built on it: they compute
 again, and nothing stored is changed or deleted.
