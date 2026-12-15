@@ -40,6 +40,7 @@ _SCHEMA = pa.schema(
 
 
 def _rows(n: int = 6) -> pa.Table:
+    """``n`` rows over two units, keyed by ``unit`` and ``t``, with two value columns."""
     return pa.Table.from_pylist(
         [
             {"unit": f"u{i % 2}", "t": i, "value": float(i), "label": f"x{i}"}
@@ -83,6 +84,7 @@ def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
 def test_a_source_names_its_project_and_table(
     project: Any, dataset: str, table: str
 ) -> None:
+    """A source gives its project and SpiralDB's full table name, per dataset and table."""
     source = SpiralDBTableSource(
         _PROJECT, table, dataset=dataset, tag_only_columns=True
     )
@@ -91,6 +93,7 @@ def test_a_source_names_its_project_and_table(
 
 
 def test_the_accessors_are_read_only(project: Any) -> None:
+    """The location properties of a source cannot be assigned."""
     source = SpiralDBTableSource(_PROJECT, "readings", tag_only_columns=True)
     with pytest.raises(AttributeError):
         source.project_id = "q"  # pyright: ignore[reportAttributeAccessIssue]
@@ -99,6 +102,7 @@ def test_the_accessors_are_read_only(project: Any) -> None:
 
 
 def test_a_restricted_copy_keeps_the_location(project: Any) -> None:
+    """``where()`` gives a copy at the same project and table."""
     source = SpiralDBTableSource(
         _PROJECT, "readings", dataset="other", tag_only_columns=True
     )
@@ -130,6 +134,7 @@ def test_service_addresses_are_normalized(project: Any, spelling: str) -> None:
 
 
 def test_a_closed_source_refuses_its_service_address(project: Any) -> None:
+    """A closed source raises ``RuntimeError``; its location properties still answer."""
     source = SpiralDBTableSource(_PROJECT, "readings", tag_only_columns=True)
     source.close()
     with pytest.raises(RuntimeError, match="closed"):
@@ -143,6 +148,7 @@ def test_a_closed_source_refuses_its_service_address(project: Any) -> None:
 
 
 def test_too_many_rows_names_the_source_and_takes_a_note(project: Any) -> None:
+    """The row-cap refusal names its source, keeps its message, and takes a caller's note."""
     source = SpiralDBTableSource(
         _PROJECT, "readings", max_rows=3, tag_only_columns=True
     )
@@ -162,6 +168,7 @@ def test_too_many_rows_names_the_source_and_takes_a_note(project: Any) -> None:
 
 
 def test_too_many_rows_names_the_restricted_copy(project: Any) -> None:
+    """A restricted copy's refusal names that copy, not the source it was made from."""
     restricted = SpiralDBTableSource(
         _PROJECT, "readings", max_rows=2, tag_only_columns=True
     ).where(unit="u1")
@@ -171,6 +178,7 @@ def test_too_many_rows_names_the_restricted_copy(project: Any) -> None:
 
 
 def test_the_error_source_is_read_only(project: Any) -> None:
+    """The ``source`` of a read-too-large error cannot be assigned."""
     source = SpiralDBTableSource(
         _PROJECT, "readings", max_rows=1, tag_only_columns=True
     )
@@ -181,6 +189,7 @@ def test_the_error_source_is_read_only(project: Any) -> None:
 
 
 def test_the_old_errors_are_gone() -> None:
+    """The replaced errors are not left in ``orcapod.errors`` (no alias)."""
     import orcapod.errors as errors
 
     assert not hasattr(errors, "SourceTooLargeError")
@@ -192,6 +201,7 @@ def test_the_old_errors_are_gone() -> None:
 
 @pytest.mark.parametrize("dataset", ["default", "other"])
 def test_a_connector_names_its_project_after_close(project: Any, dataset: str) -> None:
+    """A connector's project is configuration: readable before and after ``close()``."""
     connector = SpiralDBKeyedConnector(_PROJECT, dataset=dataset)
     assert connector.project_id == _PROJECT
     connector.close()
@@ -216,6 +226,7 @@ def test_listing_reads_no_schema_table(project: Any) -> None:
 
 
 def test_listing_does_not_warn_about_gone_tables(project: Any) -> None:
+    """Tables the schema table records but the dataset lost warn only on the explicit check."""
     project.drop_table("default.events")
     with SpiralDBKeyedConnector(_PROJECT) as connector:
         with warnings.catch_warnings():
@@ -228,6 +239,7 @@ def test_listing_does_not_warn_about_gone_tables(project: Any) -> None:
 
 
 def test_a_consistent_schema_table_checks_silently(project: Any) -> None:
+    """A complete, consistent schema table passes the check with no warning."""
     for dataset in ("default", "other"):
         with SpiralDBKeyedConnector(_PROJECT, dataset=dataset) as connector:
             with warnings.catch_warnings():
@@ -238,6 +250,7 @@ def test_a_consistent_schema_table_checks_silently(project: Any) -> None:
 def test_a_writable_connector_refuses_the_listing_and_the_check(
     project: Any,
 ) -> None:
+    """A writable connector refuses both the listing and the schema table check."""
     with SpiralDBKeyedConnector(_PROJECT, dataset="w", writable=True) as connector:
         with pytest.raises(ValueError, match="writable"):
             _ = connector.get_table_names()
@@ -246,6 +259,7 @@ def test_a_writable_connector_refuses_the_listing_and_the_check(
 
 
 def test_a_closed_connector_refuses_the_listing_and_the_check(project: Any) -> None:
+    """A closed connector refuses both the listing and the schema table check."""
     connector = SpiralDBKeyedConnector(_PROJECT)
     connector.close()
     with pytest.raises(RuntimeError, match="closed"):
@@ -258,6 +272,7 @@ def test_a_closed_connector_refuses_the_listing_and_the_check(project: Any) -> N
 
 
 def test_a_spiral_database_gives_its_connector(project: Any) -> None:
+    """A SpiralDB database gives its keyed connector, shared by its views."""
     database = SpiralDatabase(_PROJECT, "w")
     assert isinstance(database, ConnectorArrowDatabase)
     connector = database.connector

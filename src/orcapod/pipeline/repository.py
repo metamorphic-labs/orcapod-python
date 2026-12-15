@@ -519,10 +519,15 @@ class PipelineRepository:
                 publish is written again, that attempt's document). That exact
                 document is then stored, so a change to the job made after the
                 call (a rebind) changes nothing stored. A raise publishes nothing
-                and propagates unchanged; the return value is ignored. When a
-                publication of this job and document already exists, it is called
-                with the document built for this call and, unless it raises, that
-                publication is returned. ``None`` (default): no check (ITL-2267).
+                and propagates unchanged; the return value is ignored. The
+                publication returned can be an equivalent one (publications are
+                compared without run metadata): one that already exists, or one
+                another publisher stored first at the chosen version. When its
+                stored document differs from the candidate, the validator is called
+                with that stored document too, before it is returned, so every
+                publication returned stores a document the validator passed; a
+                raise then refuses the publish (the equivalent publication stays).
+                ``None`` (default): no check (ITL-2267).
 
         Raises:
             PipelinePublicationConflictError: If another writer stored a
@@ -577,6 +582,9 @@ class PipelineRepository:
         retry_key = (name, job_hash, document_hash)
         if latest is not None and _committed(latest) == (job_hash, document_hash):
             _validate(validator, saved_text)
+            self._validate_stored(
+                validator, saved_text, name, cast(int, latest[_VERSION])
+            )
             _ = self._retries.pop(retry_key, None)
             _ = self._refused_versions.pop(retry_key, None)
             return _publication_from_row(latest, source_slots=_source_slots(document))
@@ -594,6 +602,7 @@ class PipelineRepository:
                 self._retire_refused_retries(name, {attempted_version: committed})
                 if committed == (job_hash, document_hash):
                     _validate(validator, saved_text)
+                    self._validate_stored(validator, saved_text, name, attempted_version)
                     _ = self._retries.pop(retry_key, None)
                     _ = self._refused_versions.pop(retry_key, None)
                     return _publication_from_row(row)
@@ -602,9 +611,11 @@ class PipelineRepository:
             original, original_text = retry
             # The document of the earlier attempt is the one stored again.
             _validate(validator, original_text)
-            return self._write_publication(
+            written = self._write_publication(
                 replace(original, version=version), original_text
             )
+            self._validate_stored(validator, original_text, name, written.version)
+            return written
 
         function_nodes = tuple(
             sorted(
@@ -626,7 +637,34 @@ class PipelineRepository:
             description=description,
         )
         _validate(validator, saved_text)
-        return self._write_publication(publication, saved_text)
+        written = self._write_publication(publication, saved_text)
+        self._validate_stored(validator, saved_text, name, written.version)
+        return written
+
+    def _validate_stored(
+        self,
+        validator: Callable[[str], object] | None,
+        candidate: str,
+        name: tuple[str, ...],
+        version: int,
+    ) -> None:
+        """Validate the stored document of the publication ``publish`` returns.
+
+        Publications are told apart by their comparison hash, which leaves out run
+        metadata, so the publication returned can be an equivalent one (stored
+        earlier, or by another publisher that won the version) whose stored document
+        differs from the candidate the validator passed. That stored document is then
+        given to the validator too, so every publication ``publish`` returns stores a
+        document the validator passed. Nothing is read without a validator.
+        """
+        if validator is None:
+            return
+        rows = self._publication_rows(name, version)
+        if rows is None or not rows.num_rows:
+            return
+        stored = cast(str, rows[_SAVED_JOB][0].as_py())
+        if stored != candidate:
+            _validate(validator, stored)
 
     def _write_publication(
         self, publication: PipelinePublication, saved_text: str

@@ -112,10 +112,15 @@ Not changed: `RootSource`, `SourceJobNode`, `OperatorJobNode.cache_mode`, `Strea
   database itself when it has one.
 - **The validator on publish** is called once per `publish`, before anything is written,
   with the document the call stores: the freshly built one, or, when a failed earlier
-  attempt of this publish is written again, that attempt's document (the one stored). When
-  a publication of this job and document already exists, nothing is stored; the validator
-  is still called with the document built for the call, and a raise refuses the publish.
-  It is called outside the repository's write lock.
+  attempt of this publish is written again, that attempt's document (the one stored). It is
+  called outside the repository's write lock. Publications are compared without run
+  metadata (run id, status, row counts, package versions), so the publication `publish`
+  returns can be an equivalent one whose stored document differs from the candidate: one
+  that already exists (nothing is stored), or one another publisher stored first at the
+  chosen version. Its stored document is then given to the validator too, before it is
+  returned (a review finding on this pull request), so every publication `publish` returns
+  stores a document the validator passed; a raise refuses the publish and leaves the
+  equivalent publication as it is.
 - **Entry references.** A `SpiralDBTableSource` records its service address in the entry
   references it reads (`SpiralDBEntry`, provisional); that address is now the normalized
   one. Every consumer of it already normalized (`client_for_service`,
