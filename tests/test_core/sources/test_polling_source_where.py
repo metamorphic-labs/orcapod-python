@@ -530,3 +530,87 @@ def test_tuple_mask_matches_a_python_set_over_many_tuples() -> None:
         list(zip(kept["a"].to_pylist(), kept["b"].to_pylist(), kept["c"].to_pylist()))
         == expected
     )
+
+
+# ---------------------------------------------------------------------------
+# Several windows of one column (ITL-2245)
+# ---------------------------------------------------------------------------
+
+_WINDOWS = [("a", 2, 4), ("b", 1, 2), ("c", 2, 3), ("a", 1, 2)]
+"""Windows of ``trial`` by ``unit``, closed="left": (a, 1), (a, 2), (a, 3), (b, 1), (c, 2)."""
+
+
+@pytest.mark.parametrize("tag_columns", [("unit", "trial"), ("trial", "unit")])
+@pytest.mark.parametrize("reverse", [False, True], ids=["rows", "rows-reversed"])
+def test_in_ranges_is_exact_over_several_batches(
+    tag_columns: tuple[str, ...], reverse: bool
+) -> None:
+    """Every batch is matched exactly against the windows of each unit, whatever the
+    tag order or the order of the windows."""
+    windows = list(reversed(_WINDOWS)) if reverse else _WINDOWS
+    restricted = _source(tag_columns).where(
+        col("trial").in_ranges(windows, by="unit", closed="left")
+    )
+    assert _keys(_poll_all(restricted)) == [
+        ("a", 1),
+        ("a", 2),
+        ("a", 3),
+        ("b", 1),
+        ("c", 2),
+    ]
+
+
+def test_an_or_of_ranges_is_the_in_ranges_condition() -> None:
+    """``where`` reads an or of ranges as ``in_ranges``: one condition, the same rows."""
+    written = None
+    for unit, low, high in _WINDOWS:
+        window = (col("unit") == unit) & (col("trial") >= low) & (col("trial") < high)
+        written = window if written is None else written | window
+    assert written is not None
+    by_or = _source().where(written)
+    by_membership = _source().where(
+        col("trial").in_ranges(_WINDOWS, by="unit", closed="left")
+    )
+    assert by_or.condition == by_membership.condition
+    assert _rows(_poll_all(by_or)) == _rows(_poll_all(by_membership))
+
+
+def test_in_ranges_on_a_date_data_column() -> None:
+    """A data column of dates takes windows too (``closed="both"``)."""
+    restricted = _source().where(
+        col("day").in_ranges(
+            [
+                (date(2026, 1, 1), date(2026, 1, 2)),
+                (date(2026, 1, 5), date(2026, 1, 7)),
+            ],
+            closed="both",
+        )
+    )
+    assert _keys(_poll_all(restricted)) == [
+        ("a", 1),
+        ("a", 2),
+        ("a", 3),
+        ("c", 1),
+        ("c", 2),
+    ]
+
+
+def test_in_ranges_still_records_every_polled_key() -> None:
+    """Both copies of the repeated key ``(b, 1)`` lie outside the restriction: the
+    repeat is still refused, so keys are tracked also for rows the source drops."""
+    restricted = _source(impl=_RepeatsAKey()).where(
+        col("trial").in_ranges([("a", 1, 3)], by="unit", closed="left"),
+        col("trial").in_ranges([("a", 5, 6), ("a", 1, 3)], by="unit", closed="left"),
+    )
+    _ = restricted.check_for_new_data()
+    with pytest.raises(RowIdentifierError, match="repeats the key"):
+        _ = restricted.check_for_new_data()
+
+
+def test_in_ranges_config_round_trip() -> None:
+    """The restriction is saved and loaded with the source."""
+    restricted = _source().where(
+        col("trial").in_ranges(_WINDOWS, by="unit", closed="left")
+    )
+    loaded = PollingSource.from_config(json.loads(json.dumps(restricted.to_config())))
+    assert loaded.condition == restricted.condition

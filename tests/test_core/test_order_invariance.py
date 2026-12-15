@@ -1225,6 +1225,50 @@ def test_database_stream_and_rows_agree_on_tag_data_and_token_fields(
             _assert_stream_and_row_fields(stream, native_async=False)
 
 
+def test_a_range_restriction_does_not_depend_on_the_arrangement(
+    tmp_path: Path,
+) -> None:
+    """``col(c).in_ranges`` (ITL-2245): the table's arrangement, the order of the rows
+    and the order the ``by`` columns are named in change no row and no condition."""
+    rows = [("a", 1, 1, 2), ("b", 2, 1, 1), ("a", 2, 0, 1), ("b", 1, 2, 3)]
+    spellings = {
+        "declared": col("t3").in_ranges(rows, by=("t1", "t2"), closed="both"),
+        "rows-reversed": col("t3").in_ranges(
+            list(reversed(rows)), by=("t1", "t2"), closed="both"
+        ),
+        "by-reversed": col("t3").in_ranges(
+            [(t2, t1, low, high) for t1, t2, low, high in rows],
+            by=("t2", "t1"),
+            closed="both",
+        ),
+    }
+    results: dict[str, dict[str, Any]] = {}
+    for i, (order, layout) in enumerate(ARRANGEMENTS):
+        raw = table(MAIN, order, layout)
+        with fake_spiral_sdk.install(tmp_path / str(i)):
+            external = fake_spiral_sdk.ExternalProject("project").create_table(
+                "default.rows", key_schema=raw.select(MAIN.tags).schema
+            )
+            external.write(raw)
+            external.record(raw.schema)
+            for name, condition in spellings.items():
+                stream = SpiralDBTableSource(
+                    "project",
+                    "rows",
+                    tag_columns=MAIN.tag_orders()[order],
+                    source_id="rows",
+                    tag_only_columns=True,
+                ).where(condition)
+                results[f"{order}-{layout}-{name}"] = {
+                    "rows": row_identity(list(stream.iter_data())),
+                    "condition": stream.condition.to_config(),
+                    "content_hash": stream.content_hash().to_string(),
+                }
+    assert_all_equal(results)
+    # Of the six rows, (b, 2, 2) lies in no window of its (t1, t2).
+    assert len(next(iter(results.values()))["rows"]) == 5
+
+
 def test_plain_derived_source_and_rows_agree_on_data_and_token_fields() -> None:
     for order, layout in ARRANGEMENTS:
         job = PipelineJob(name="fields", database=InMemoryArrowDatabase())
