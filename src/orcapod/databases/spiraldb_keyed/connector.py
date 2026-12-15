@@ -69,7 +69,6 @@ from orcapod.errors import (
     NullInNonNullableColumnError,
     SpiralDBKeyPlannedReadError,
     SpiralDBScanEstimateWarning,
-    SpiralDBScanTooLargeError,
     SpiralDBUntrustedServiceError,
     SpiralDBWriteNotSupportedError,
     TableSchemaError,
@@ -1847,12 +1846,20 @@ def _key_remedy(column: str, schema: pa.Schema) -> str:
     )
 
 
+class ScanBudgetExceededError(ValueError):
+    """A restricted scan with no key range is estimated above its byte bound (ITL-2259).
+
+    Raised by ``SpiralDBTable.scan_batches``, which is internal: ``SpiralDBTableSource``
+    raises ``SpiralDBScanTooLargeError`` in its place, naming itself (ITL-2267).
+    """
+
+
 def _require_bounded_scan(
     splits: Sequence[Any] | None, bound: int, leading: str, schema: pa.Schema
 ) -> None:
     """Refuse, or warn about, a restricted scan with no key range (ITL-2259).
 
-    Raises ``SpiralDBScanTooLargeError`` when SpiralDB's estimate of the planned scan
+    Raises ``ScanBudgetExceededError`` when SpiralDB's estimate of the planned scan
     (``_scan_estimate``) is above ``bound``. Refuses only what is certain: when any
     split has no estimate, issues ``SpiralDBScanEstimateWarning`` and lets the read go
     on.
@@ -1876,7 +1883,7 @@ def _require_bounded_scan(
         )
         return
     if estimate > bound:
-        raise SpiralDBScanTooLargeError(
+        raise ScanBudgetExceededError(
             f"the restriction plans no key range on the leading key column "
             f"{leading!r}, so the read would scan the whole table and filter it: "
             f"about {estimate:,} bytes (SpiralDB's estimate), more than "
@@ -2401,7 +2408,7 @@ class SpiralDBTable:
                 splits, ITL-2311), a warning and the read goes on.
 
         Raises:
-            SpiralDBScanTooLargeError: If ``where`` names no leading key column and
+            ScanBudgetExceededError: If ``where`` names no leading key column and
                 SpiralDB estimates the scan above ``max_scan_bytes``.
             SpiralDBKeyPlannedReadError: If a key-planned read cannot finish: one key
                 is still above SpiralDB's budget, a piece keeps failing, or a key
@@ -2472,8 +2479,8 @@ class SpiralDBTable:
                 _require_bounded_scan(
                     splits, max_scan_bytes, key_columns[0], stored_schema
                 )
-            except SpiralDBScanTooLargeError as exc:
-                raise SpiralDBScanTooLargeError(
+            except ScanBudgetExceededError as exc:
+                raise ScanBudgetExceededError(
                     f"SpiralDB table {connector._qualified(self._table_name)!r} under "  # pyright: ignore[reportPrivateUsage]  # owns the handle
                     f"where {where.text()}: {exc}"
                 ) from None
@@ -3137,10 +3144,26 @@ class SpiralDBKeyedConnector:
             raise RuntimeError("SpiralDBKeyedConnector is closed")
         require_same_process(self._pid)
 
+    @property
+    def project_id(self) -> str:
+        """The SpiralDB project this connector reads (and, when writable, writes).
+
+        Configuration, not a connection: readable after ``close()`` (ITL-2267).
+        """
+        return self._project_id
+
     def service_address(self) -> str:
-        """Return the address (API URL) of the SpiralDB service this connector reads."""
+        """Return the address (API URL) of the SpiralDB service this connector reads.
+
+        The address is normalized (``normalize_service_address``: scheme and host
+        lower-cased, a default port and a trailing ``/`` dropped), so two spellings of
+        one address compare equal (ITL-2267).
+
+        Raises:
+            RuntimeError: If this connector has been closed.
+        """
         self._require_open()
-        return service_address(self._client)
+        return normalize_service_address(service_address(self._client))
 
     def _writable_tables(self) -> SpiralDBTables | None:
         """The database tables, or ``None`` on a plain connector.
@@ -3389,19 +3412,44 @@ class SpiralDBKeyedConnector:
     def get_table_names(self) -> list[str]:
         """Return all table names in this connector's dataset, sorted alphabetically.
 
-        The listing excludes the internal schema table. A table recorded in
-        the schema table that the dataset no longer holds is warned about.
+        SpiralDB's own listing of the dataset's tables (its catalog), reading no table:
+        the dataset's schema table is not read, and its name is left out of the
+        listing. ``check_schema_table`` checks the schema table against this listing.
 
         Raises:
-            TableSchemaError: If the dataset's schema table is not complete.
+            RuntimeError: If this connector has been closed.
+            ValueError: If this connector is writable: list a writable database's
+                tables with ``ConnectorArrowDatabase.list_table_paths``.
 
         Returns:
             Sorted list of plain table name strings (no ``dataset.`` prefix).
         """
         self._require_open()
         self._refuse_if_writable()
-        with self._service_call("list the tables of", "*"):
-            listed = _list_dataset(self._client, self._project_id, self._dataset)
+        listed = self._listed_tables()
+        return sorted(name for name in listed.values() if name != SCHEMA_TABLE)
+
+    def check_schema_table(self) -> None:
+        """Check the dataset's schema table against SpiralDB's listing (ITL-2267).
+
+        Reads SpiralDB's listing of the dataset's tables and, when the dataset holds a
+        schema table, the schema table itself. A table the schema table records that
+        the dataset no longer holds is warned about (``UnrecordedTableSchemaWarning``,
+        once per dataset and set of tables in the process). Orcapod does not call this
+        method itself: reading a table's recorded schema (opening a table) already
+        refuses an incomplete schema table, and a listing (``get_table_names``) reads
+        no schema table.
+
+        Raises:
+            RuntimeError: If this connector has been closed.
+            ValueError: If this connector is writable: its schema table is kept by
+                ``ConnectorArrowDatabase``.
+            TableSchemaError: If the dataset's schema table cannot be read in full or
+                is not complete.
+        """
+        self._require_open()
+        self._refuse_if_writable()
+        listed = self._listed_tables()
         with _about_table(f"{self._project_id}/{self._dataset}"):
             recorded = (
                 (self._schemas.rows() or {}) if SCHEMA_TABLE in listed.values() else {}
@@ -3413,7 +3461,11 @@ class SpiralDBKeyedConnector:
                 f"the {SCHEMA_TABLE} of SpiralDB dataset {self._project_id}/"
                 f"{self._dataset} records tables that the dataset no longer holds: {gone}",
             )
-        return sorted(name for name in listed.values() if name != SCHEMA_TABLE)
+
+    def _listed_tables(self) -> dict[str, str]:
+        """SpiralDB's listing of the dataset's tables: name by table id."""
+        with self._service_call("list the tables of", "*"):
+            return _list_dataset(self._client, self._project_id, self._dataset)
 
     def lookup_table(self, table_name: str) -> SpiralDBTable:
         """Look the table up once, for several items of its metadata (ITL-1350).

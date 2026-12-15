@@ -22,11 +22,10 @@ from orcapod.databases import DeltaTableDatabase
 from orcapod.errors import (
     InputValidationError,
     ProvisionalHashWarning,
-    SourceTooLargeError,
 )
 from orcapod.pipeline.async_orchestrator import AsyncPipelineOrchestrator
 from orcapod.pipeline.serialization import resolve_source_from_config
-from orcapod.sources import DerivedSource, SpiralDBTableSource
+from orcapod.sources import DerivedSource, SpiralDBTableSource, SpiralDBTooManyRowsError
 from orcapod.utils.provisional import (
     recording_provisional_uses,
     reset_provisional_use_warnings,
@@ -230,7 +229,7 @@ class TestTheCopy:
 
         assert _column("spike_time_us", limited) == [10, 20]
         assert _column("spike_time_us", filtered) == [5, 15]
-        with pytest.raises(SourceTooLargeError):
+        with pytest.raises(SpiralDBTooManyRowsError):
             _source(tags_as_data=_COPY, max_rows=3).as_table()
 
     def test_the_notebook_preview_shows_the_copy(self, project):

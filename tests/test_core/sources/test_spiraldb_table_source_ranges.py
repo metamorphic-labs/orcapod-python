@@ -25,9 +25,9 @@ import pytest
 
 from orcapod import PipelineJob, function_pod
 from orcapod.databases import DeltaTableDatabase
-from orcapod.errors import InconsistentSourceError, SourceTooLargeError
+from orcapod.errors import InconsistentSourceError
 from orcapod.pipeline.async_orchestrator import AsyncPipelineOrchestrator
-from orcapod.sources import SpiralDBTableSource
+from orcapod.sources import SpiralDBTableSource, SpiralDBTooManyRowsError
 from orcapod.types import Condition, col
 from tests.test_databases import fake_spiral_sdk
 from tests.test_docs._doc_samples import extract_blocks
@@ -663,7 +663,7 @@ class TestReads:
         assert fake_spiral_sdk.scan_log[0].kwargs["where"] is not None
 
     def test_a_window_over_the_cap_names_the_window(self, project):
-        with pytest.raises(SourceTooLargeError, match=r"unit >= 2.*max_rows"):
+        with pytest.raises(SpiralDBTooManyRowsError, match=r"unit >= 2.*max_rows"):
             _source(max_rows=4).where(col("unit") >= 2).as_table()
 
     def test_the_limit_counts_matching_rows(self, project):

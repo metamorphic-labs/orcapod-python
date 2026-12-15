@@ -919,6 +919,19 @@ class DerivedSource(RootSource):
         return None
 
     @property
+    def origin(self) -> FunctionJobNode | OperatorJobNode | RootSource:
+        """What this source derives from, read-only (ITL-2267).
+
+        The job node whose stored results it reads (``node.as_source()`` gives the
+        node), or the root source whose tags it offers as data (``tags_as_data``): the
+        object given at construction, or the one rebuilt when a saved job is loaded.
+        After a load, a job-node origin is the node reopened from storage, not the
+        writer's live node. Always present. ``stored_result_origin`` and
+        ``restored_result_origin`` answer narrower questions for slot binding.
+        """
+        return self._origin
+
+    @property
     def stored_result_origin(self) -> FunctionJobNode | OperatorJobNode | None:
         """Return the stored-result node for the slot dependency walk."""
         if self._source_only or self.live_source_inputs is not None:

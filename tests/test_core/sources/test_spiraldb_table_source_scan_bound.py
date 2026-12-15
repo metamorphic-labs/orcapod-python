@@ -19,13 +19,15 @@ from typing import Any, cast
 import pyarrow as pa
 import pytest
 
-from orcapod.errors import (
-    SourceTooLargeError,
-    SpiralDBScanEstimateWarning,
-    SpiralDBScanTooLargeError,
-)
+from orcapod.errors import SpiralDBScanEstimateWarning
 from orcapod.databases import SpiralDBKeyedConnector
-from orcapod.sources import SpiralDBTableSource
+from orcapod.databases.spiraldb_keyed.connector import ScanBudgetExceededError
+from orcapod.sources import (
+    SpiralDBReadTooLargeError,
+    SpiralDBScanTooLargeError,
+    SpiralDBTableSource,
+    SpiralDBTooManyRowsError,
+)
 from orcapod.types import Condition, col, cols
 from tests.test_databases import fake_spiral_sdk
 
@@ -149,10 +151,19 @@ class TestRefusal:
         # Planned, never read.
         assert fake_spiral_sdk.scan_log == []
 
-    def test_the_error_is_a_source_too_large_error(self, project, estimates):
+    def test_the_error_is_a_read_too_large_error_naming_its_source(
+        self, project, estimates
+    ):
+        """The refusal is a ``SpiralDBReadTooLargeError`` carrying the refused source,
+        and not the row-count error (ITL-2267)."""
         estimates(_HUGE)
-        with pytest.raises(SourceTooLargeError):
-            _source().where(unit=3).as_table()
+        source = _source().where(unit=3)
+        with pytest.raises(SpiralDBReadTooLargeError) as caught:
+            source.as_table()
+        assert isinstance(caught.value, SpiralDBScanTooLargeError)
+        assert not isinstance(caught.value, SpiralDBTooManyRowsError)
+        assert isinstance(caught.value, ValueError)
+        assert caught.value.source is source
 
     def test_the_real_size_of_the_scan_is_what_is_estimated(self, project):
         """The fake's default estimate is the bytes the scan would read."""
@@ -410,7 +421,9 @@ class TestProjection:
 
     def test_above_the_bound_names_the_leading_key(self, project, estimates):
         estimates(_HUGE)
-        with pytest.raises(SpiralDBScanTooLargeError, match="'group'"):
+        # The table is internal: its refusal is the connector's own error, which
+        # the source raises as ``SpiralDBScanTooLargeError`` (ITL-2267).
+        with pytest.raises(ScanBudgetExceededError, match="'group'"):
             self._scan(max_scan_bytes=512 * _MIB)
 
     def test_no_estimate_warns_and_reads(self, project, estimates):

@@ -28,13 +28,12 @@ from orcapod.errors import (
     InconsistentSourceError,
     InputValidationError,
     RestrictedAggregationWarning,
-    SourceTooLargeError,
 )
 from orcapod.pipeline.async_orchestrator import AsyncPipelineOrchestrator
 from orcapod.pipeline.restrictions import restrictions_in_force
 from orcapod.core.sources.base import RootSource
 from orcapod.core.sources.cached_source import CachedSource
-from orcapod.sources import SpiralDBTableSource
+from orcapod.sources import SpiralDBTableSource, SpiralDBTooManyRowsError
 from orcapod.core.operators import MapData
 from orcapod.types import CacheMode, Condition, col
 from orcapod.types.condition import check_equality_conditions
@@ -2886,7 +2885,7 @@ def test_non_range_membership_cap_counts_matching_rows(project):
     assert _timestamps(source) == [4]
     scan = fake_spiral_sdk.scan_log[-1]
     assert scan.filter is None and scan.limit is None
-    with pytest.raises(SourceTooLargeError):
+    with pytest.raises(SpiralDBTooManyRowsError):
         _timestamps(_source(max_rows=1).where(note=["n4", "n5", *misses]))
 
 

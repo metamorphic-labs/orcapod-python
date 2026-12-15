@@ -1,0 +1,383 @@
+"""Public read-only accessors of sources, nodes, jobs and repositories (ITL-2267).
+
+Each accessor replaces a private attribute a downstream caller read: where a cache,
+node or repository keeps its data, what a wrapper wraps, the saved document of a
+job, and a check of the exact document a repository stores or loads. Everything is
+exercised through the public interface.
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+from orcapod import PipelineJob, PipelineRepository, function_pod
+from orcapod.core.nodes.function_node import FunctionJobNode
+from orcapod.core.nodes.operator_node import OperatorJobNode
+from orcapod.databases import (
+    ConnectorArrowDatabase,
+    InMemoryArrowDatabase,
+    SQLiteConnector,
+)
+from orcapod.operators import SelectDataColumns
+from orcapod.sources import CSVSource, DerivedSource, DictSource
+from orcapod.types import CacheMode
+
+NAME = ("reports", "daily")
+
+
+@function_pod(output_keys="total")
+def add_pair(x: int, y: int) -> int:
+    """Add the two input columns."""
+    return x + y
+
+
+def _source(value: int, source_id: str | None = None) -> DictSource:
+    """A two-tag, two-data input."""
+    return DictSource(
+        data=[
+            {"group": "a", "trial": 1, "x": value, "y": 1},
+            {"group": "b", "trial": 2, "x": value, "y": 2},
+        ],
+        tag_columns=["group", "trial"],
+        tag_only_columns=True,
+        source_id=source_id or f"measurements_{value}",
+    )
+
+
+def _job(
+    database: InMemoryArrowDatabase | None,
+    value: int = 1,
+    *,
+    name: str | tuple[str, ...] = "daily",
+    result_database: InMemoryArrowDatabase | None = None,
+) -> PipelineJob:
+    """A job with a function node ``total`` and an operator node ``picked``."""
+    job = PipelineJob(name=name, database=database, result_database=result_database)
+    with job:
+        total = add_pair.pod(_source(value), label="total")
+        _ = SelectDataColumns(["total"])(total, label="picked")
+    return job
+
+
+# ------------------------------------------------------------------ CachedSource
+
+
+def test_a_cache_gives_its_database_and_its_source() -> None:
+    first, second = InMemoryArrowDatabase(), InMemoryArrowDatabase()
+    source_a, source_b = _source(1), _source(2)
+    cache_a = source_a.cached(cache_database=first)
+    cache_b = source_b.cached(cache_database=second, cache_path_prefix=("p", "q"))
+    assert cache_a.cache_database is first
+    assert cache_b.cache_database is second
+    assert cache_a.cached_source is source_a
+    assert cache_b.cached_source is source_b
+    # Pipeline-graph inputs are unchanged: a source has none.
+    assert cache_a.upstreams == () and cache_a.producer is None
+    with pytest.raises(AttributeError):
+        cache_a.cache_database = second  # pyright: ignore[reportAttributeAccessIssue]
+
+
+def test_a_cache_database_is_unchanged_by_a_read() -> None:
+    database = InMemoryArrowDatabase()
+    cache = _source(1).cached(cache_database=database)
+    _ = cache.as_table()
+    assert cache.cache_database is database
+
+
+# ------------------------------------------------------------------ DerivedSource
+
+
+def test_a_derived_source_gives_the_node_it_reads() -> None:
+    job = _job(InMemoryArrowDatabase())
+    _ = job.run()
+    total, picked = job.nodes["total"], job.nodes["picked"]
+    assert isinstance(total, FunctionJobNode)
+    assert isinstance(picked, OperatorJobNode)
+    assert total.as_source().origin is total
+    assert picked.as_source().origin is picked
+
+
+def test_a_derived_source_over_a_source_gives_that_source() -> None:
+    root = _source(1)
+    derived = DerivedSource(
+        root, source_id="copied", tags_as_data={"group": "group_copy", "trial": "t"}
+    )
+    assert derived.origin is root
+    assert derived.stored_result_origin is None
+    with pytest.raises(AttributeError):
+        derived.origin = root  # pyright: ignore[reportAttributeAccessIssue]
+
+
+def test_after_a_load_the_origin_is_the_reopened_node(tmp_path: Path) -> None:
+    database = InMemoryArrowDatabase()
+    job = _job(database)
+    _ = job.run()
+    path = tmp_path / "job.json"
+    job.save(path)
+    loaded = PipelineJob.load(path, database=database)
+    reopened = loaded.nodes["total"]
+    origin = reopened.as_source().origin
+    assert origin is reopened
+    assert origin is not job.nodes["total"]
+
+
+# ------------------------------------------------------------------ job nodes
+
+
+def test_nodes_report_no_database_before_one_is_attached() -> None:
+    job = _job(None)
+    total, picked = job.nodes["total"], job.nodes["picked"]
+    assert isinstance(total, FunctionJobNode)
+    assert isinstance(picked, OperatorJobNode)
+    assert total.pipeline_database is None
+    assert total.result_database is None
+    assert total.ephemeral_result_database is None
+    assert picked.cache_database is None
+
+
+@pytest.mark.parametrize("name", ["daily", ("reports", "daily")])
+def test_nodes_report_the_jobs_views(name: str | tuple[str, ...]) -> None:
+    database = InMemoryArrowDatabase()
+    job = _job(database, name=name)
+    total, picked = job.nodes["total"], job.nodes["picked"]
+    assert isinstance(total, FunctionJobNode)
+    assert isinstance(picked, OperatorJobNode)
+    scope = (name,) if isinstance(name, str) else name
+    pipeline_database = total.pipeline_database
+    result_database = total.result_database
+    cache_database = picked.cache_database
+    assert pipeline_database is not None and result_database is not None
+    assert cache_database is not None
+    assert pipeline_database.base_path == scope
+    # By default the results are kept beside the pipeline records, under ``_result``.
+    assert result_database.base_path == (*scope, "_result")
+    assert cache_database.base_path == scope
+    assert picked.cache_mode is CacheMode.OFF
+
+
+def test_a_separate_result_database_is_the_nodes() -> None:
+    database, results = InMemoryArrowDatabase(), InMemoryArrowDatabase()
+    job = _job(database, result_database=results)
+    total = job.nodes["total"]
+    assert isinstance(total, FunctionJobNode)
+    assert total.result_database is results
+    pipeline_database = total.pipeline_database
+    assert pipeline_database is not None and pipeline_database is not results
+
+
+def test_attach_databases_sets_what_the_accessors_report() -> None:
+    job = _job(None)
+    total, picked = job.nodes["total"], job.nodes["picked"]
+    assert isinstance(total, FunctionJobNode)
+    assert isinstance(picked, OperatorJobNode)
+    pipeline, results = InMemoryArrowDatabase(), InMemoryArrowDatabase()
+    total.attach_databases(pipeline_database=pipeline, result_database=results)
+    picked.attach_databases(pipeline, cache_mode=CacheMode.LOG)
+    assert total.pipeline_database is pipeline
+    assert total.result_database is results
+    assert picked.cache_database is pipeline
+    assert picked.cache_mode is CacheMode.LOG
+
+
+def test_the_ephemeral_database_is_set_only_through_its_setter() -> None:
+    job = _job(InMemoryArrowDatabase())
+    total = job.nodes["total"]
+    assert isinstance(total, FunctionJobNode)
+    scratch = InMemoryArrowDatabase()
+    with pytest.raises(AttributeError):
+        total.ephemeral_result_database = scratch  # pyright: ignore[reportAttributeAccessIssue]
+    assert total.ephemeral_result_database is None
+    total.set_ephemeral_database(scratch)
+    assert total.ephemeral_result_database is scratch
+    # The ephemeral database is not the result database.
+    assert total.result_database is not scratch
+    total.set_ephemeral_database(None)
+    assert total.ephemeral_result_database is None
+
+
+def test_the_node_accessors_are_read_only() -> None:
+    job = _job(InMemoryArrowDatabase())
+    total, picked = job.nodes["total"], job.nodes["picked"]
+    other = InMemoryArrowDatabase()
+    with pytest.raises(AttributeError):
+        total.pipeline_database = other
+    with pytest.raises(AttributeError):
+        total.result_database = other
+    with pytest.raises(AttributeError):
+        picked.cache_database = other
+
+
+# ------------------------------------------------------------------ ConnectorArrowDatabase
+
+
+def test_a_connector_database_gives_its_connector(tmp_path: Path) -> None:
+    connector = SQLiteConnector(str(tmp_path / "db.sqlite"))
+    try:
+        database = ConnectorArrowDatabase(connector)
+        assert database.connector is connector
+        assert database.at("a").connector is connector
+        assert database.at("a", "b").at("c").connector is connector
+        with pytest.raises(AttributeError):
+            database.connector = connector  # pyright: ignore[reportAttributeAccessIssue]
+    finally:
+        connector.close()
+
+
+# ------------------------------------------------------------------ PipelineJob.to_json
+
+
+def test_to_json_is_what_save_writes(tmp_path: Path) -> None:
+    job = _job(InMemoryArrowDatabase())
+    before = job.to_json()
+    _ = job.run()
+    after = job.to_json()
+    path = tmp_path / "job.json"
+    job.save(path)
+    assert path.read_text(encoding="utf-8") == after
+    assert json.loads(before)["run"]["status"] != json.loads(after)["run"]["status"]
+
+
+def test_to_json_is_covered_by_the_marked_job_refusal() -> None:
+    """``to_json`` is a guarded public method: the enumeration in
+    ``test_marked_job_refuses_every_member`` calls it on a marked job."""
+    from orcapod.pipeline.job import PIPELINE_JOB_INSPECTION
+
+    assert "to_json" not in PIPELINE_JOB_INSPECTION
+
+
+# ------------------------------------------------------------------ PipelineRepository
+
+
+def test_a_repository_gives_its_database() -> None:
+    database = InMemoryArrowDatabase()
+    repository = PipelineRepository(database)
+    assert repository.database is database
+    with pytest.raises(AttributeError):
+        repository.database = database  # pyright: ignore[reportAttributeAccessIssue]
+
+
+def test_the_validator_sees_exactly_what_is_stored_and_loaded() -> None:
+    database = InMemoryArrowDatabase()
+    job = _job(database)
+    _ = job.run()
+    repository = PipelineRepository(InMemoryArrowDatabase())
+    published: list[str] = []
+    publication = repository.publish(job, NAME, validator=published.append)
+    assert len(published) == 1
+    loaded_documents: list[str] = []
+    full = repository.load(NAME, database=database, validator=loaded_documents.append)
+    view = repository.load(
+        NAME, read_only=True, database=database, validator=loaded_documents.append
+    )
+    assert loaded_documents == [published[0], published[0]]
+    assert full.publication == publication
+    assert view.publication == publication
+
+
+def test_a_rebind_in_the_validator_changes_nothing_stored() -> None:
+    """Validation and storage are one step: the document checked is the one stored."""
+    database = InMemoryArrowDatabase()
+    job = _job(database, 1)
+    repository = PipelineRepository(InMemoryArrowDatabase())
+    validated: list[str] = []
+
+    def rebind_after_checking(document: str) -> None:
+        validated.append(document)
+        job.bind(sources={"measurements_1": _source(7, "other_measurements")})
+
+    _ = repository.publish(job, NAME, validator=rebind_after_checking)
+    stored: list[str] = []
+    _ = repository.load(NAME, database=database, validator=stored.append)
+    assert stored == validated
+    # The job did change, after the document was built.
+    assert job.to_json() != validated[0]
+
+
+def test_a_validator_that_raises_publishes_nothing() -> None:
+    job = _job(InMemoryArrowDatabase())
+    repository = PipelineRepository(InMemoryArrowDatabase())
+    refusal = ValueError("not reviewed")
+
+    def refuse(document: str) -> None:
+        raise refusal
+
+    with pytest.raises(ValueError) as caught:
+        _ = repository.publish(job, NAME, validator=refuse)
+    assert caught.value is refusal
+    assert repository.list_versions(NAME) == []
+    assert job.publication is None
+
+
+def test_a_validator_runs_on_a_republish_of_the_same_document() -> None:
+    job = _job(InMemoryArrowDatabase())
+    repository = PipelineRepository(InMemoryArrowDatabase())
+    first = repository.publish(job, NAME)
+    seen: list[str] = []
+    again = repository.publish(job, NAME, validator=seen.append)
+    assert again == first
+    assert len(seen) == 1
+    with pytest.raises(LookupError):
+        _ = repository.publish(job, NAME, validator=_raise_lookup)
+    assert [p.version for p in repository.list_versions(NAME)] == [1]
+
+
+def _raise_lookup(document: str) -> None:
+    raise LookupError(document[:0])
+
+
+def test_a_validator_return_value_is_ignored() -> None:
+    job = _job(InMemoryArrowDatabase())
+    repository = PipelineRepository(InMemoryArrowDatabase())
+    publication = repository.publish(job, NAME, validator=lambda _: False)
+    assert publication.version == 1
+    loaded = repository.load(NAME, validator=lambda _: False)
+    assert loaded.publication == publication
+
+
+@pytest.mark.parametrize("read_only", [False, True])
+def test_a_load_validator_runs_before_any_source_is_rebuilt(
+    tmp_path: Path, read_only: bool
+) -> None:
+    """A refused document rebuilds nothing: its CSV source, whose file is gone, is not
+    opened."""
+    csv = tmp_path / "rows.csv"
+    _ = csv.write_text("group,trial,x,y\na,1,1,1\nb,2,1,2\n", encoding="utf-8")
+    source = CSVSource(str(csv), tag_columns=["group", "trial"], tag_only_columns=True)
+    database = InMemoryArrowDatabase()
+    job = PipelineJob(name="daily", database=database)
+    with job:
+        _ = add_pair.pod(source, label="total")
+    repository = PipelineRepository(InMemoryArrowDatabase())
+    _ = repository.publish(job, NAME)
+    csv.unlink()
+    refusal = RuntimeError("refused before rebuilding")
+    seen: list[str] = []
+
+    def refuse(document: str) -> None:
+        seen.append(document)
+        raise refusal
+
+    with pytest.raises(RuntimeError) as caught:
+        _ = repository.load(
+            NAME, read_only=read_only, database=database, validator=refuse
+        )
+    assert caught.value is refusal
+    assert str(csv) in seen[0]
+
+
+def test_both_validators_take_the_restriction_policy_into_account() -> None:
+    """The document checked on publish is the stored one, also when restrictions are
+    stripped or kept."""
+    job = _job(InMemoryArrowDatabase())
+    repository = PipelineRepository(InMemoryArrowDatabase())
+    for keep in (False, True):
+        seen: list[str] = []
+        stored: list[str] = []
+        publication = repository.publish(
+            job, (*NAME, str(keep)), keep_restrictions=keep, validator=seen.append
+        )
+        _ = repository.load(publication.name, validator=stored.append)
+        assert stored == seen

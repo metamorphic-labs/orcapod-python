@@ -17,10 +17,10 @@ import pytest
 
 from orcapod import PipelineJob, function_pod
 from orcapod.databases import DeltaTableDatabase
-from orcapod.errors import RowIdentifierError, SourceTooLargeError
+from orcapod.errors import RowIdentifierError
 from orcapod.pipeline.async_orchestrator import AsyncPipelineOrchestrator
 from orcapod.pipeline.serialization import resolve_source_from_config
-from orcapod.sources import SpiralDBTableSource
+from orcapod.sources import SpiralDBTableSource, SpiralDBTooManyRowsError
 from tests.test_databases import fake_spiral_sdk
 
 _PROJECT = "example-project"
@@ -331,7 +331,7 @@ class TestRowCap:
             _PROJECT, "event", max_rows=3, tag_only_columns=True
         )
 
-        with pytest.raises(SourceTooLargeError) as raised:
+        with pytest.raises(SpiralDBTooManyRowsError) as raised:
             next(source.iter_data())
 
         assert fake_spiral_sdk.scan_log == []
@@ -349,12 +349,12 @@ class TestRowCap:
             _PROJECT, "event", max_rows=3, tag_only_columns=True
         )
 
-        with pytest.raises(SourceTooLargeError) as raised:
+        with pytest.raises(SpiralDBTooManyRowsError) as raised:
             source.as_table()
 
         assert fake_spiral_sdk.count_log == []
         assert [s.limit for s in fake_spiral_sdk.scan_log] == [4]
-        with pytest.raises(SourceTooLargeError) as counted:
+        with pytest.raises(SpiralDBTooManyRowsError) as counted:
             next(source.iter_data())
         assert [c.limit for c in fake_spiral_sdk.count_log] == [4]
         assert str(raised.value) == str(counted.value)
@@ -373,7 +373,7 @@ class TestRowCap:
             _PROJECT, "event", max_rows=3, limit=4, tag_only_columns=True
         )
 
-        with pytest.raises(SourceTooLargeError, match="limit=4"):
+        with pytest.raises(SpiralDBTooManyRowsError, match="limit=4"):
             source.as_table()
 
     def test_a_filtered_read_over_the_cap_stops_while_reading(self, project):
@@ -386,7 +386,7 @@ class TestRowCap:
             tag_only_columns=True,
         )
 
-        with pytest.raises(SourceTooLargeError, match="max_rows=3"):
+        with pytest.raises(SpiralDBTooManyRowsError, match="max_rows=3"):
             list(source.iter_data())
 
     def test_a_filtered_read_within_the_cap_is_read(self, project):
@@ -665,7 +665,7 @@ class TestInAJob:
         calls: list[float | None] = []
         job = self._job(tmp_path / "store", calls, max_rows=3)
 
-        with pytest.raises(SourceTooLargeError):
+        with pytest.raises(SpiralDBTooManyRowsError):
             job.run()
 
         assert calls == []
@@ -760,7 +760,7 @@ class TestNotebookPreview:
         source = SpiralDBTableSource(
             _PROJECT, "big", max_rows=20, tag_only_columns=True
         )
-        with pytest.raises(SourceTooLargeError):
+        with pytest.raises(SpiralDBTooManyRowsError):
             source.as_table()
         fake_spiral_sdk.scan_log.clear()
         fake_spiral_sdk.count_log.clear()

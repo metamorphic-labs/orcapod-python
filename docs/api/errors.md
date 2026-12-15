@@ -1,6 +1,7 @@
 # Errors
 
-Exceptions and warnings defined in `orcapod.errors`.
+Exceptions and warnings defined in `orcapod.errors`, and the SpiralDB read refusals,
+defined beside `SpiralDBTableSource` and imported from `orcapod.sources`.
 
 SpiralDB entry references are provisional as a whole in 0.4.0, so `orcapod.SpiralDBEntry`
 and its fields, `read()`, `scan()`, `prefetch`, the trusted-service rule for automatic
@@ -48,9 +49,11 @@ These exceptions and warnings report problems identifying, binding, or reading s
 
 ::: orcapod.errors.RepeatedDictKeyError
 
-::: orcapod.errors.SourceTooLargeError
+::: orcapod.sources.SpiralDBReadTooLargeError
 
-::: orcapod.errors.SpiralDBScanTooLargeError
+::: orcapod.sources.SpiralDBTooManyRowsError
+
+::: orcapod.sources.SpiralDBScanTooLargeError
 
 ::: orcapod.errors.SpiralDBScanEstimateWarning
 

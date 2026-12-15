@@ -7,7 +7,7 @@ import json
 import logging
 import os
 import threading
-from collections.abc import Mapping, Set
+from collections.abc import Callable, Mapping, Set
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from io import StringIO
@@ -258,6 +258,15 @@ def _without_run_restrictions(
     return json.dumps(document, indent=2), document
 
 
+def _validate(validator: Callable[[str], object] | None, document: str) -> None:
+    """Give ``document`` to the caller's ``validator``, when one is given (ITL-2267).
+
+    Its return value is ignored; what it raises propagates unchanged.
+    """
+    if validator is not None:
+        _ = validator(document)
+
+
 def _document_hash(saved_text: str) -> ContentHash:
     """Hash the saved document in the form publications are compared in.
 
@@ -408,6 +417,11 @@ class PipelineRepository:
         self._refused_versions: dict[_RetryKey, int] = {}
         self._old_layouts_reported: bool = False
 
+    @property
+    def database(self) -> ArrowDatabaseProtocol:
+        """The database this repository keeps its publications in, as given (ITL-2267)."""
+        return self._database
+
     def _record_id(self, name: tuple[str, ...], version: int) -> bytes:
         """Encode a unique key across data contexts, names and versions."""
         return json.dumps(
@@ -470,6 +484,7 @@ class PipelineRepository:
         description: str | None = None,
         *,
         keep_restrictions: bool = False,
+        validator: Callable[[str], object] | None = None,
     ) -> PipelinePublication:
         """Publish a saved snapshot and return its publication.
 
@@ -497,6 +512,17 @@ class PipelineRepository:
                 them; a version of its own when they differ from the latest
                 publication's. Default ``False``: every restriction but a
                 defining one is left out.
+            validator: Keyword-only. Called with the JSON document Orcapod is
+                about to store, before anything is written: the job's
+                ``to_json()`` with its run restrictions left out unless
+                ``keep_restrictions`` (or, when an earlier failed attempt of this
+                publish is written again, that attempt's document). That exact
+                document is then stored, so a change to the job made after the
+                call (a rebind) changes nothing stored. A raise publishes nothing
+                and propagates unchanged; the return value is ignored. When a
+                publication of this job and document already exists, it is called
+                with the document built for this call and, unless it raises, that
+                publication is returned. ``None`` (default): no check (ITL-2267).
 
         Raises:
             PipelinePublicationConflictError: If another writer stored a
@@ -510,7 +536,12 @@ class PipelineRepository:
                 then.
         """
         publication = self._publish(
-            job, name, author, description, keep_restrictions=keep_restrictions
+            job,
+            name,
+            author,
+            description,
+            keep_restrictions=keep_restrictions,
+            validator=validator,
         )
         # The job records what it was last published as (ITL-2260). Kept in this
         # one place so that the publish-side record can be dropped on its own.
@@ -525,6 +556,7 @@ class PipelineRepository:
         description: str | None,
         *,
         keep_restrictions: bool,
+        validator: Callable[[str], object] | None,
     ) -> PipelinePublication:
         """Publish a saved snapshot and return its publication (see ``publish``)."""
         job._refuse_if_interrupted("publish")  # pyright: ignore[reportPrivateUsage]  # a marked job may be partly changed (ITL-2208, ITL-2210)
@@ -544,6 +576,7 @@ class PipelineRepository:
         latest = self._latest(name, for_publish=True)
         retry_key = (name, job_hash, document_hash)
         if latest is not None and _committed(latest) == (job_hash, document_hash):
+            _validate(validator, saved_text)
             _ = self._retries.pop(retry_key, None)
             _ = self._refused_versions.pop(retry_key, None)
             return _publication_from_row(latest, source_slots=_source_slots(document))
@@ -560,12 +593,15 @@ class PipelineRepository:
                 committed = _committed(row)
                 self._retire_refused_retries(name, {attempted_version: committed})
                 if committed == (job_hash, document_hash):
+                    _validate(validator, saved_text)
                     _ = self._retries.pop(retry_key, None)
                     _ = self._refused_versions.pop(retry_key, None)
                     return _publication_from_row(row)
         _ = self._refused_versions.pop(retry_key, None)
         if retry is not None:
             original, original_text = retry
+            # The document of the earlier attempt is the one stored again.
+            _validate(validator, original_text)
             return self._write_publication(
                 replace(original, version=version), original_text
             )
@@ -589,6 +625,7 @@ class PipelineRepository:
             author=author,
             description=description,
         )
+        _validate(validator, saved_text)
         return self._write_publication(publication, saved_text)
 
     def _write_publication(
@@ -798,6 +835,7 @@ class PipelineRepository:
         read_only: Literal[False] = False,
         database: ArrowDatabaseProtocol | None = None,
         result_database: ArrowDatabaseProtocol | None = None,
+        validator: Callable[[str], object] | None = None,
     ) -> PipelineJob: ...
 
     @overload
@@ -809,6 +847,7 @@ class PipelineRepository:
         read_only: Literal[True],
         database: ArrowDatabaseProtocol | None = None,
         result_database: ArrowDatabaseProtocol | None = None,
+        validator: Callable[[str], object] | None = None,
     ) -> SourceOnlyPipelineJob: ...
 
     @overload
@@ -820,6 +859,7 @@ class PipelineRepository:
         read_only: bool,
         database: ArrowDatabaseProtocol | None = None,
         result_database: ArrowDatabaseProtocol | None = None,
+        validator: Callable[[str], object] | None = None,
     ) -> PipelineJob | SourceOnlyPipelineJob: ...
 
     def load(
@@ -830,6 +870,7 @@ class PipelineRepository:
         read_only: bool = False,
         database: ArrowDatabaseProtocol | None = None,
         result_database: ArrowDatabaseProtocol | None = None,
+        validator: Callable[[str], object] | None = None,
     ) -> PipelineJob | SourceOnlyPipelineJob:
         """Load a published job with the same rules as `PipelineJob.load`.
 
@@ -847,6 +888,11 @@ class PipelineRepository:
                 keyed SpiralDB repository database.
             database: Optional override for the job's database binding.
             result_database: Optional override for the job's result database binding.
+            validator: Keyword-only. Called with the publication's stored JSON
+                document before any source or database is rebuilt; that exact
+                document is then loaded. A raise loads nothing and propagates
+                unchanged; the return value is ignored. ``None`` (default): no
+                check (ITL-2267).
 
         Returns:
             A `PipelineJob` by default, or a `SourceOnlyPipelineJob` when
@@ -859,9 +905,11 @@ class PipelineRepository:
             ValueError: If the name or version is invalid, or the job cannot be loaded.
         """
         name, ver, row = self._publication_row(name, ver)
+        document = cast(str, row[_SAVED_JOB][0].as_py())
+        _validate(validator, document)
         try:
             job = PipelineJob._load_saved_job(
-                StringIO(cast(str, row[_SAVED_JOB][0].as_py())),
+                StringIO(document),
                 database=database,
                 result_database=result_database,
                 read_only=read_only,
