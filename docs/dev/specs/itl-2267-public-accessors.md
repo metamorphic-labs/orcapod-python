@@ -1,10 +1,125 @@
-# ITL-2267: public read-only accessors for source and job internals (proposal)
+# ITL-2267: public read-only accessors for source and job internals
 
 **Issue:** ITL-2267 (follows ITL-2260, which added `PipelineJob.database`,
 `PipelineJob.result_database`, `PipelineJob.publication` and
 `PipelineRepository.publication`)
 **Date:** 2026-12-13
-**Status:** proposal, for the developer to approve or amend. Nothing is implemented yet.
+**Status:** decided by the developer on 2026-12-15, item by item (section
+[Decisions](#decisions-2026-12-15)); implemented in the same pull request. The sections after
+the decisions are the proposal as reviewed, amended to match them.
+
+## Decisions (2026-12-15)
+
+The developer reviewed the proposal item by item. What is implemented:
+
+1. **`CachedSource.cache_database -> ArrowDatabaseProtocol`**, read-only. `cached_source`
+   stays the way to reach the wrapped source. `StreamProtocol.upstreams` and `producer` keep
+   meaning pipeline-graph inputs only: `()` and `None` for every source, wrappers included.
+2. **`DerivedSource.origin -> FunctionJobNode | OperatorJobNode | RootSource`**, read-only,
+   always present: what was given at construction, or rebuilt on load; after a load a
+   job-node origin is the node reopened from storage, not the writer's live node.
+   `stored_result_origin` and `restored_result_origin` stay as they are (Q8); ITL-2318
+   reconsiders them.
+3. **`SpiralDBTableSource`**: read-only `project_id -> str`; read-only
+   `table_identifier -> str`, SpiralDB's own full name `<project>.<dataset>.<table>`,
+   documented as opaque display text callers never parse; method
+   `service_address() -> str` (may open the connector; `RuntimeError` when closed; the
+   sign-in error when no sign-in is available). **No** `dataset` and **no** `table_name`
+   properties: the three-part split depends on the connector and the table format (another
+   table format may name tables differently).
+4. **Q9**: `service_address()` returns the normalized address, on the source and on
+   `SpiralDBKeyedConnector.service_address()` (an existing method, changed), so two
+   spellings of one address compare equal. Both docstrings say so.
+5. **`SpiralDBKeyedConnector.project_id -> str`**, read-only, readable after `close()`. **No**
+   `dataset` property.
+6. **Q5**: `SpiralDBKeyedConnector.get_table_names()` returns only SpiralDB's own table
+   listing (the catalog endpoint), reading no table: it no longer reads the dataset's schema
+   table. It still leaves out the schema table's own name and still refuses a writable
+   connector. New public method **`SpiralDBKeyedConnector.check_schema_table() -> None`**
+   (behaviour below, for the developer to confirm in review).
+7. **`SpiralDBTable`, `SpiralDBTables`**: nothing exposed (Q7). Read observers are ITL-2320
+   (general, through connector protocol methods); not implemented here.
+8. **`ConnectorArrowDatabase.connector -> DBConnectorProtocol`**, read-only; a view from
+   `at(...)` returns the same connector; writing through it directly bypasses the database's
+   buffering and checks and is not supported. Its four undocumented read methods
+   (`get_all_records`, `get_record_by_id`, `get_records_by_ids`,
+   `get_records_with_column_value`) get Google docstrings, so they appear in the API
+   reference.
+9. **Job nodes**, on the concrete classes only (no shared protocol, no base-class member:
+   the stores differ in nature). All are `None` until databases are attached.
+   - `FunctionJobNode`: read-only `pipeline_database` (pipeline records) and
+     `result_database` (function results; by default `pipeline_database.at("_result")`;
+     not the ephemeral database and not a database a pod carries).
+     `ephemeral_result_database` becomes a read-only property (Q6), set only through
+     `set_ephemeral_database`.
+   - `OperatorJobNode`: read-only `cache_database` (its output cache; written only under
+     `LOG` / `REPLAY`; `cache_mode` exists).
+   - `SideEffectJobNode` and `SourceJobNode`: nothing.
+10. **Dropped**: `PipelineJob.written_databases()` and `pending_flush_databases` (Q4). The
+    destination policy is the caller's, and "everything a run writes" is not a defined
+    property (the walk relies on private attribute conventions). ITL-2321 designs a
+    write-destination policy.
+11. **`PipelineJob.to_json() -> str`**: exactly the JSON document `save(path)` writes
+    (raises `RuntimeError` as `save` does after an interrupted change). Not `saved_text`.
+12. **`PipelineRepository`**, replacing Q1 and Q2's proposals (no `saved_job_text`, no
+    `load_text`, no `publish(saved_text=)`, no `expected_json`):
+    - `publish(job, ..., validator=None)`: Orcapod builds the JSON document it will store
+      (run restrictions stripped, or kept with `keep_restrictions=True`), calls
+      `validator(document)`, then stores exactly that document. A raise publishes nothing
+      and propagates unchanged; the return value is ignored.
+    - `load(name, ver=None, ..., validator=None)`: Orcapod reads the publication's stored
+      JSON document, calls `validator(document)` before rebuilding any source or database,
+      then loads exactly that document; a raise rebuilds nothing. The job keeps its
+      `publication` record. Full and `read_only=True` loads alike.
+    - read-only `database -> ArrowDatabaseProtocol`, where publications are kept.
+13. **Errors (Q3)**, replacing `SourceTooLargeError` (SpiralDB-only, recently added, barely
+    used: removed, no alias). Defined beside `SpiralDBTableSource`, exported from
+    `orcapod.sources`:
+    - `SpiralDBReadTooLargeError(ValueError)`, the base, with read-only
+      `source -> SpiralDBTableSource` (always set);
+    - `SpiralDBTooManyRowsError(SpiralDBReadTooLargeError)`: a read would return more than
+      `max_rows` (what `SourceTooLargeError` was);
+    - `SpiralDBScanTooLargeError(SpiralDBReadTooLargeError)`: moved from `orcapod.errors`
+      and re-parented.
+    Messages are unchanged; callers add context with `add_note`.
+
+Not changed: `RootSource`, `SourceJobNode`, `OperatorJobNode.cache_mode`, `StreamProtocol`.
+
+### Implementation notes for review
+
+- **`check_schema_table()` (decision 6), as implemented.** On a plain connector it reads
+  SpiralDB's listing of the dataset and, when the dataset holds a schema table, the schema
+  table itself. It raises `TableSchemaError` when the schema table cannot be read in full
+  or is not complete, and warns (`UnrecordedTableSchemaWarning`, once per dataset and set
+  of tables in the process, as before) about tables the schema table records that the
+  dataset no longer holds. It raises `RuntimeError` on a closed connector and refuses a
+  writable one (`ValueError`), as `get_table_names` does: a writable dataset's schema
+  table is kept by `ConnectorArrowDatabase`. Orcapod never calls it itself. Opening a
+  table (reading its recorded schema) already reads the schema table and refuses an
+  incomplete one, which is the half of the check that needs no listing; the gone-table
+  warning needs SpiralDB's listing, which a table open does not read, so it is issued only
+  by an explicit `check_schema_table()`. A listing (`get_table_names`) calls neither.
+  **For the developer to confirm**, or to ask that a table open also run the gone-table
+  check (one listing call per connector).
+- **The scan refusal inside the connector.** `SpiralDBTable.scan_batches` (internal) raises
+  the connector module's own `ScanBudgetExceededError(ValueError)`;
+  `SpiralDBTableSource` raises `SpiralDBScanTooLargeError(str(error), source=self)` in its
+  place, so the connector takes no source only to name it in an error (the no
+  message-only parameters rule) and the message is unchanged.
+- **Node databases in a job** are the job's views: a node's `pipeline_database` (and an
+  operator's `cache_database`) is `job.database.at(*job.name)`; a function node's
+  `result_database` is `pipeline_database.at("_result")`, or the job's separate result
+  database itself when it has one.
+- **The validator on publish** is called once per `publish`, before anything is written,
+  with the document the call stores: the freshly built one, or, when a failed earlier
+  attempt of this publish is written again, that attempt's document (the one stored). When
+  a publication of this job and document already exists, nothing is stored; the validator
+  is still called with the document built for the call, and a raise refuses the publish.
+  It is called outside the repository's write lock.
+- **Entry references.** A `SpiralDBTableSource` records its service address in the entry
+  references it reads (`SpiralDBEntry`, provisional); that address is now the normalized
+  one. Every consumer of it already normalized (`client_for_service`,
+  `require_trusted_service`).
 
 ## Overview
 
@@ -27,7 +142,7 @@ How this document is organized:
    for every class involved, its whole existing public interface (generated from the code)
    and the proposed additions.
 4. [Internals not to expose](#4-internals-not-to-expose), with the narrower operation.
-5. [Open questions](#5-open-questions), each with a recommendation.
+5. [Questions and their answers](#5-questions-and-their-answers-2026-12-15).
 6. [Out of scope](#6-out-of-scope-observed-in-passing): observed in passing, for follow-up
    issues.
 
@@ -90,37 +205,39 @@ The needs, grouped (most valuable first, as in the issue):
 
 ## 2. Needs to accessors
 
-**New** marks a proposed member; **existing** one that already serves. Every new accessor is
-read-only.
+**New** marks a decided member; **existing** one that already serves. Every new accessor is
+read-only. Amended to the decisions of 2026-12-15.
 
 | Need | Private name | Public replacement | Kind | Status |
 |---|---|---|---|---|
 | N2 | `CachedSource._source` | `CachedSource.cached_source` | property | existing (documented) |
 | N1 | `CachedSource._cache_database` | `CachedSource.cache_database -> ArrowDatabaseProtocol` | property | **new** |
 | N2 | `DerivedSource._origin` | `DerivedSource.origin -> FunctionJobNode \| OperatorJobNode \| RootSource` | property | **new** |
-| N1 | `._pipeline_database` | `pipeline_database -> ArrowDatabaseProtocol \| None` on `FunctionJobNode`, `OperatorJobNode`, `SideEffectJobNode` | property | **new** |
+| N1 | `FunctionJobNode._pipeline_database` | `FunctionJobNode.pipeline_database -> ArrowDatabaseProtocol \| None` | property | **new** |
+| N1 | `OperatorJobNode._pipeline_database` | `OperatorJobNode.cache_database -> ArrowDatabaseProtocol \| None` | property | **new** |
+| N1 | `SideEffectJobNode._pipeline_database` | none (decision 9) | | not exposed |
 | N1 | `FunctionJobNode._cached_function_pod.result_database` | `FunctionJobNode.result_database -> ArrowDatabaseProtocol \| None` | property | **new** |
-| N1 | (ephemeral result database) | `FunctionJobNode.ephemeral_result_database` | instance attribute | existing (public by name; see Q6) |
+| N1 | (ephemeral result database) | `FunctionJobNode.ephemeral_result_database` | property | **changed** to read-only (Q6) |
 | N1 | `OperatorJobNode._cache_mode` | `OperatorJobNode.cache_mode` | property | existing (documented) |
-| N1 | `write_scope_databases`, `pod_result_databases` | `PipelineJob.written_databases(*, load_only=False) -> tuple[ArrowDatabaseProtocol, ...]` | method | **new** |
-| N1 | `PipelineJob._retry_attachment_flushes` | `PipelineJob.pending_flush_databases -> tuple[ArrowDatabaseProtocol, ...]` | property | **new** (see Q4) |
-| N3 | `SpiralDBTableSource._project_id`, `._dataset`, `._table_name` | `SpiralDBTableSource.project_id`, `.dataset`, `.table_name -> str` | properties | **new** |
-| N3 | `SpiralDBTableSource._connector()._client` | `SpiralDBTableSource.service_address() -> str` | method | **new** |
-| N3 | `SpiralDBKeyedConnector._project_id` | `SpiralDBKeyedConnector.project_id`, `.dataset -> str` | properties | **new** |
-| N3 | `connector._client` (address) | `SpiralDBKeyedConnector.service_address()` | method | existing (documented) |
+| N1 | `write_scope_databases`, `pod_result_databases`, `PipelineJob._retry_attachment_flushes` | none: dropped (decision 10, ITL-2321) | | not exposed |
+| N3 | `SpiralDBTableSource._project_id` | `SpiralDBTableSource.project_id -> str` | property | **new** |
+| N3 | `SpiralDBTableSource._dataset`, `._table_name` | `SpiralDBTableSource.table_identifier -> str` (opaque display text) | property | **new** |
+| N3 | `SpiralDBTableSource._connector()._client` | `SpiralDBTableSource.service_address() -> str` (normalized) | method | **new** |
+| N3 | `SpiralDBKeyedConnector._project_id` | `SpiralDBKeyedConnector.project_id -> str` | property | **new** |
+| N3 | `connector._client` (address) | `SpiralDBKeyedConnector.service_address()` | method | existing, **changed** to return the normalized address (Q9) |
 | N3 | `ConnectorArrowDatabase._connector` | `ConnectorArrowDatabase.connector -> DBConnectorProtocol` | property | **new** |
-| N4 | `SpiralDBTableSource._too_large` | `SourceTooLargeError.source -> SourceProtocol \| None` (the caller catches and adds a note) | exception attribute | **new** (see Q3) |
+| N4 | `SpiralDBTableSource._too_large` | `SpiralDBReadTooLargeError.source -> SpiralDBTableSource` (the caller catches and adds a note) | exception attribute | **new** (Q3) |
 | N5 | `PipelineRepository._database` | `PipelineRepository.database -> ArrowDatabaseProtocol` | property | **new** |
-| N5 | `PipelineRepository._saved_publication` | `PipelineRepository.saved_job_text(name, ver=None) -> str` | method | **new** |
-| N5 | `PipelineJob._load_saved_job` | `PipelineRepository.load_text(text, *, read_only=False, database=None, result_database=None)` | method | **new** (see Q1) |
-| N5 | `PipelineJob._saved_text` | `PipelineJob.saved_text() -> str` | method | **new** |
-| N5 | replacing `job._saved_text` to publish a checked text | `PipelineRepository.publish(..., saved_text=None)` | new keyword | **new** (see Q2) |
-| N6 | `_list_dataset`, `_service_call` | `SpiralDBKeyedConnector.get_table_names()` reads only the catalog | behaviour of an existing method | **changed** (see Q5) |
-| N6 | `SpiralDBTable._connector`, `SpiralDBTables._project_id` | none: internal classes (see section 4 and Q7) | | not exposed |
+| N5 | `PipelineRepository._saved_publication`, `PipelineJob._load_saved_job` | `PipelineRepository.load(..., validator=)` | new keyword | **new** (Q1) |
+| N5 | `PipelineJob._saved_text` | `PipelineJob.to_json() -> str` | method | **new** |
+| N5 | replacing `job._saved_text` to publish a checked text | `PipelineRepository.publish(..., validator=)` | new keyword | **new** (Q2) |
+| N6 | `_list_dataset`, `_service_call` | `SpiralDBKeyedConnector.get_table_names()` reads only the catalog; `check_schema_table()` checks the schema table | changed behaviour, new method | **changed** (Q5) |
+| N6 | `SpiralDBTable._connector`, `SpiralDBTables._project_id` | none: internal classes (section 4, Q7, ITL-2320) | | not exposed |
 | N6 | `connector._client`, module `sp` | none (see section 4) | | not exposed |
 
-Count: 15 new members (counting `project_id`, `dataset` and `table_name` as three), one new
-keyword, one changed behaviour, and three existing members that already serve.
+Count: 13 new members (properties, methods and the error attribute), two new keywords, one
+new method changing where a check runs, three changed behaviours, three new error classes,
+and three existing members that already serve.
 
 ## 3. Per class: existing and proposed interface
 
@@ -161,7 +278,7 @@ Existing:
 
 Inherited from `RootSource`: see 3.4.
 
-Proposed:
+Decided (2026-12-15):
 
 | Member | Kind | Type | Meaning | When absent |
 |---|---|---|---|---|
@@ -203,11 +320,11 @@ Existing:
 | `stored_result_origin` | property | `-> FunctionJobNode \| OperatorJobNode \| None` | yes | Return the stored-result node for the slot dependency walk. |
 | `to_config` | method | `(db_registry: Any = None) -> dict[str, Any]` | yes | Serialize this source to a JSON-compatible dict. |
 
-Proposed:
+Decided (2026-12-15):
 
 | Member | Kind | Type | Meaning | When absent |
 |---|---|---|---|---|
-| `origin` | read-only property | `FunctionJobNode \| OperatorJobNode \| RootSource` | What this source derives from: the job node whose stored results it reads, or the root source whose tags it offers as data (`tags_as_data`). The object given at construction (`node.as_source()` gives the node). | Never absent. |
+| `origin` | read-only property | `FunctionJobNode \| OperatorJobNode \| RootSource` | What this source derives from: the job node whose stored results it reads, or the root source whose tags it offers as data (`tags_as_data`). The object given at construction (`node.as_source()` gives the node), or rebuilt on load; after a load, a job-node origin is the node reopened from storage, not the writer's live node. | Never absent. |
 
 `stored_result_origin` exists but answers a narrower question (the stored-result node for the
 slot dependency walk, `None` for a root-source origin), so it does not serve R3, which walks
@@ -255,14 +372,16 @@ Existing:
 `to_config()` already returns `project_id`, `dataset` and `table_name`, but as a saved form, not
 an accessor.
 
-Proposed:
+Decided (2026-12-15):
 
 | Member | Kind | Type | Meaning | When absent |
 |---|---|---|---|---|
 | `project_id` | read-only property | `str` | The SpiralDB project the table is in, as given. | Never absent. |
-| `dataset` | read-only property | `str` | The dataset within the project, as given (default `"default"`). | Never absent. |
-| `table_name` | read-only property | `str` | The table's name in the dataset, as given. | Never absent. |
-| `service_address()` | method | `str` | The address of the SpiralDB service this source reads, as `SpiralDBKeyedConnector.service_address()` gives it. A method, not a property: it may open the source's connector (and so need a sign-in). | Raises `RuntimeError` when the source is closed; raises the sign-in error when no sign-in is available. |
+| `table_identifier` | read-only property | `str` | SpiralDB's own full name of the table, `<project>.<dataset>.<table>`: opaque display text that callers never parse. | Never absent. |
+| `service_address()` | method | `str` | The normalized address of the SpiralDB service this source reads, as `SpiralDBKeyedConnector.service_address()` gives it. A method, not a property: it may open the source's connector (and so need a sign-in). | Raises `RuntimeError` when the source is closed; raises `SpiralDBSignInError` when no sign-in is available. |
+
+No `dataset` and no `table_name` (decision 3): the split into three parts depends on the
+connector and the table format.
 
 ### 3.4 `RootSource` (`orcapod.core.sources.RootSource`, in the API reference): shared base of the three sources
 
@@ -339,13 +458,16 @@ Existing:
 
 `to_config()` already returns `project_id` and `dataset` as a saved form.
 
-Proposed:
+Decided (2026-12-15):
 
 | Member | Kind | Type | Meaning | When absent |
 |---|---|---|---|---|
 | `project_id` | read-only property | `str` | The SpiralDB project this connector reads (and, when writable, writes). | Never absent. Readable after `close()` (it is configuration, not a connection). |
-| `dataset` | read-only property | `str` | The dataset within the project. | Never absent; readable after `close()`. |
-| `get_table_names()` | existing method, changed | `list[str]` | Lists the dataset's tables from SpiralDB's catalog only, reading no table row; the internal schema table is still left out. See Q5. | |
+| `service_address()` | existing method, changed | `str` | Returns the normalized address (Q9). | Raises `RuntimeError` when closed. |
+| `get_table_names()` | existing method, changed | `list[str]` | Lists the dataset's tables from SpiralDB's catalog only, reading no table (not the schema table); the schema table's name is still left out; a writable connector is still refused. See Q5. | |
+| `check_schema_table()` | new method | `None` | Checks the dataset's schema table against SpiralDB's listing: `TableSchemaError` when it is incomplete, a warning (once) about tables it records that the dataset no longer holds. Orcapod never calls it itself; see the implementation notes. | Refuses a closed or writable connector. |
+
+No `dataset` property (decision 5).
 
 ### 3.6 `SpiralDBTable` (`orcapod.databases.spiraldb_keyed.connector.SpiralDBTable`, not in the API reference)
 
@@ -442,14 +564,13 @@ proposed; see section 4 and Q7):
 Public instance attribute set in `__init__`: `max_hierarchy_depth` (the deepest record path
 it accepts). Four reading methods (`get_all_records`, `get_record_by_id`,
 `get_records_by_ids`, `get_records_with_column_value`) have no docstring, so they are public
-but absent from the API reference: worth fixing while here (they are
-`ArrowDatabaseProtocol` methods).
+but absent from the API reference: fixed here (decision 8), with Google docstrings.
 
-Proposed:
+Decided (2026-12-15):
 
 | Member | Kind | Type | Meaning | When absent |
 |---|---|---|---|---|
-| `connector` | read-only property | `DBConnectorProtocol` | The connector this database reads and writes through (`SpiralDBKeyedConnector`, `SQLiteConnector`, `PostgreSQLConnector`), as given. For inspection: its `project_id`, `dataset`, `service_address()`, `to_config()`. Writing through it directly bypasses the database's buffering and checks and is not supported (a writable SpiralDB connector refuses raw writes already). | Never absent. A view made with `at(...)` returns the same connector. |
+| `connector` | read-only property | `DBConnectorProtocol` | The connector this database reads and writes through (`SpiralDBKeyedConnector`, `SQLiteConnector`, `PostgreSQLConnector`), as given. For inspection: its `project_id`, `service_address()`, `to_config()`. Writing through it directly bypasses the database's buffering and checks and is not supported (a writable SpiralDB connector refuses raw writes already). | Never absent. A view made with `at(...)` returns the same connector. |
 
 ### 3.9 Job nodes
 
@@ -493,12 +614,13 @@ Public instance attribute set in `__init__`: `ephemeral_result_database:
 ArrowDatabaseProtocol | None`, the database that holds this node's ephemeral results for the
 session (`None` when none); it is assigned through `set_ephemeral_database`. See Q6.
 
-Proposed:
+Decided (2026-12-15):
 
 | Member | Kind | Type | Meaning | When absent |
 |---|---|---|---|---|
-| `pipeline_database` | read-only property | `ArrowDatabaseProtocol \| None` | The database this node writes its pipeline records to (`attach_databases(pipeline_database=...)`; in a job, the job's database scoped to the node). | `None` until databases are attached. |
-| `result_database` | read-only property | `ArrowDatabaseProtocol \| None` | The database this node stores its function results in: the `result_database` given to `attach_databases` (in a job, the job's separate result database), by default `pipeline_database.at("_result")`. Not the ephemeral database, and not a result database the pod itself carries (`@function_pod(result_database=...)`), which `PipelineJob.written_databases()` covers. | `None` until databases are attached. |
+| `pipeline_database` | read-only property | `ArrowDatabaseProtocol \| None` | The database this node writes its pipeline records to (`attach_databases(pipeline_database=...)`; in a job, the view `job.database.at(*job.name)`). | `None` until databases are attached. |
+| `result_database` | read-only property | `ArrowDatabaseProtocol \| None` | The database this node stores its function results in: the `result_database` given to `attach_databases` (in a job, the job's separate result database when it has one), by default `pipeline_database.at("_result")`. Not the ephemeral database, and not a result database the pod itself carries (`@function_pod(result_database=...)`). | `None` until databases are attached. |
+| `ephemeral_result_database` | instance attribute made a read-only property (Q6) | `ArrowDatabaseProtocol \| None` | Set only through `set_ephemeral_database`. | `None` when none is set. |
 
 #### `OperatorJobNode`
 
@@ -526,11 +648,11 @@ Existing:
 | `run` | method | `(*, load_only: bool = False) -> StreamView` | yes | Run the node as a job run would, and return a ``StreamView`` of its rows. |
 | `set_ephemeral_database` | method | `(database: ArrowDatabaseProtocol \| None) -> None` | yes | No-op — full ephemeral support for operators is deferred to ITL-509. |
 
-Proposed:
+Decided (2026-12-15):
 
 | Member | Kind | Type | Meaning | When absent |
 |---|---|---|---|---|
-| `pipeline_database` | read-only property | `ArrowDatabaseProtocol \| None` | The database this node keeps its cache in (written only when `cache_mode` is `LOG` or `REPLAY`). | `None` until databases are attached. |
+| `cache_database` | read-only property | `ArrowDatabaseProtocol \| None` | The database this node keeps its output cache in (written only when `cache_mode` is `LOG` or `REPLAY`; in a job, the view `job.database.at(*job.name)`). Named for what it holds, not `pipeline_database` (decision 9). | `None` until databases are attached. |
 
 `cache_mode` already serves R6.
 
@@ -550,11 +672,11 @@ Existing:
 | `require_storable_tables` | method | `(pipeline_database: ArrowDatabaseProtocol) -> None` | no | Refuse a database that cannot store this node's invocation log (ITL-1162). |
 | `run` | method | `(*, load_only: bool = False) -> StreamView` | no | Run the node as ``job.run()`` runs it and return a ``StreamView`` of its rows. |
 
-Proposed:
+Decided (2026-12-15):
 
 | Member | Kind | Type | Meaning | When absent |
 |---|---|---|---|---|
-| `pipeline_database` | read-only property | `ArrowDatabaseProtocol \| None` | The database this node keeps its invocation log in. | `None` until databases are attached. |
+| (none) | | | Decision 9: nothing is exposed on `SideEffectJobNode`. | |
 
 #### `SourceJobNode`
 
@@ -687,9 +809,8 @@ Existing (no change proposed: a source slot writes no database; its bound source
 | `trace` | method | `(row: Mapping[str, Any], column: str) -> Trace` | yes | Trace cells of this node back to the source cells they were made from. |
 | `why_missing` | method | `(source: str, record_id: str) -> Absence` | yes | Say whether rows from one source record reach this node, and if not, why. |
 
-`pipeline_database` is proposed on the three concrete classes rather than on
-`RunHoldingNode`, which is about run state; one small shared definition is an implementation
-choice.
+The accessors are on the concrete classes only, with no shared protocol and no base-class
+member (decision 9): the stores differ in nature.
 
 `CachedFunctionPod` (what R5 reaches through) is not exported and stays internal:
 `FunctionJobNode.result_database` replaces the walk.
@@ -754,13 +875,15 @@ Inherited from `AbstractPipelineBase` (not in the API reference):
 | `source_pods` | property | `-> dict[str, Any]` | no | Copy of compiled nodes that are source nodes (label → node). |
 | `to_invocations` | method | `() -> InvocationGraph` | no | Extract an ``InvocationGraph`` from the compiled ``_persistent_node_map``. |
 
-Proposed:
+Decided (2026-12-15):
 
 | Member | Kind | Type | Meaning | When absent |
 |---|---|---|---|---|
-| `written_databases(*, load_only=False)` | method | `tuple[ArrowDatabaseProtocol, ...]` | Every database a run of this job may write, each once, in a stable order: the job's database and result database, each node's pipeline and result databases, the result databases its function pods carry, the ephemeral databases, and what feeds the job from outside its nodes (each `CachedSource`'s cache database, the result databases of a function pod stream bound to a slot). With `load_only=True`, what a load-only run may write (only cached-source caches). The public form of the walk a run already makes for its write scopes; it reads no data. | An empty tuple for a job with nothing attached. |
-| `pending_flush_databases` | read-only property | `tuple[ArrowDatabaseProtocol, ...]` | The databases whose flush failed in an earlier run and that the next full run retries first. | An empty tuple when nothing is pending. See Q4. |
-| `saved_text()` | method | `str` | The job in its saved-job format: exactly the text `save(path)` writes. | Raises `RuntimeError` as `save` does when an operation that changes the job was interrupted. |
+| `to_json()` | method | `str` | The job as the JSON document `save(path)` writes, exactly. | Raises `RuntimeError` as `save` does when an operation that changes the job was interrupted. |
+
+Dropped (decision 10): `written_databases()` and `pending_flush_databases`. The destination
+policy is the caller's, and "everything a run writes" is not a defined property; ITL-2321
+designs a write-destination policy. `saved_text()` was renamed `to_json()` (decision 11).
 
 ### 3.11 `PipelineRepository` (`orcapod.pipeline.PipelineRepository`, in the API reference)
 
@@ -774,14 +897,16 @@ Existing:
 | `publication` | method | `(name: str \| tuple[str, ...], ver: int \| None = None) -> PipelinePublication` | yes | Return the record of one publication. |
 | `publish` | method | `(job: PipelineJob, name: str \| tuple[str, ...] \| None = None, author: str \| None = None, description: str \| None = None, *, keep_restrictions: bool = False) -> PipelinePublication` | yes | Publish a saved snapshot and return its publication. |
 
-Proposed:
+Decided (2026-12-15):
 
 | Member | Kind | Type | Meaning | When absent |
 |---|---|---|---|---|
 | `database` | read-only property | `ArrowDatabaseProtocol` | The database the repository keeps its publications in, as given. | Never absent. |
-| `saved_job_text(name, ver=None)` | method | `str` | The saved job document a publication stores (the text `load` rebuilds the job from). `ver=None` is the latest version. | Raises `KeyError` as `publication` does when the name or version has no publication. |
-| `load_text(text, *, read_only=False, database=None, result_database=None)` | method | `PipelineJob \| SourceOnlyPipelineJob` | Load a job from saved job text with the repository's rules (`load`'s: the reader's credentials, reuse of the repository database for an omitted keyed SpiralDB binding). Its `publication` is `None`: text alone does not say which publication it is. See Q1. | Raises `ValueError` as `load` does. |
-| `publish(..., saved_text=None)` | new keyword | | Publish this text in place of a fresh `job.saved_text()`, refused (`ValueError`) unless it decodes to this job (same job hash, nodes and slots). Lets a caller publish exactly what it checked. See Q2. | `None`: as today. |
+| `publish(..., validator=None)` | new keyword | `Callable[[str], object] \| None` | Orcapod builds the JSON document it will store (run restrictions stripped, or kept with `keep_restrictions=True`), calls `validator(document)`, then stores exactly that document. A raise publishes nothing and propagates unchanged; the return value is ignored. See the implementation notes for the repeated and retried publish. | `None`: no check. |
+| `load(..., validator=None)` | new keyword | `Callable[[str], object] \| None` | Orcapod reads the publication's stored JSON document, calls `validator(document)` before rebuilding any source or database, then loads exactly that document; a raise rebuilds nothing. The job keeps its `publication` record; full and `read_only=True` loads alike. | `None`: no check. |
+
+Dropped (decision 12): `saved_job_text`, `load_text`, `publish(saved_text=)` and an
+`expected_json` keyword.
 
 ## 4. Internals not to expose
 
@@ -789,78 +914,69 @@ Proposed:
 |---|---|---|
 | `SpiralDBKeyedConnector._client` (the SDK client) | Handing out the SDK object exposes its lifetime (the connector closes it, shares it across `share_client()` copies, and refuses use from a forked process) and ties callers to spiral-sdk's API. The only use is reading the service address. | `SpiralDBKeyedConnector.service_address()` (existing) and the new `SpiralDBTableSource.service_address()`. |
 | `ConnectorArrowDatabase._connector._client` | Same. | `ConnectorArrowDatabase.connector.service_address()`. |
-| `SpiralDBTableSource._connector()` | It creates the connector on first call and the source owns and closes it; returning it invites use after `close()`. | `project_id`, `dataset`, `table_name`, `service_address()`. |
-| `SpiralDBTableSource._too_large` | It is a message builder; replacing it on the class changes every source in the process. The repository's rule is that the caller with the context annotates the error. | `SourceTooLargeError.source` (the refused source); the caller catches it and calls `add_note(...)` with its advice. See Q3. |
-| `_list_dataset`, `_service_call` (module functions) | Raw HTTP listing and Orcapod's error translation around it: implementation, and the listing goes through an endpoint spiral-sdk does not offer, so it may move. | `SpiralDBKeyedConnector.get_table_names()`, changed to read only the catalog (Q5). Its errors are already translated. |
-| `SpiralDBTable._connector`, `SpiralDBTables._project_id` | Both classes are internal (neither is in the API reference; `SpiralDBTables` is never handed to a caller). The downstream library reads these only inside wrappers it installs over Orcapod's methods to report reads per project; replacing Orcapod's methods is not a supported extension point, and an accessor would not make it one. | None now. The underlying need, observing reads per project, is better served by a supported read hook; proposed as a follow-up issue (Q7). |
+| `SpiralDBTableSource._connector()` | It creates the connector on first call and the source owns and closes it; returning it invites use after `close()`. | `project_id`, `table_identifier`, `service_address()`. |
+| `SpiralDBTableSource._too_large` | It is a message builder; replacing it on the class changes every source in the process. The repository's rule is that the caller with the context annotates the error. | `SpiralDBReadTooLargeError.source` (the refused source); the caller catches it and calls `add_note(...)` with its advice. See Q3. |
+| `_list_dataset`, `_service_call` (module functions) | Raw HTTP listing and Orcapod's error translation around it: implementation, and the listing goes through an endpoint spiral-sdk does not offer, so it may move. | `SpiralDBKeyedConnector.get_table_names()`, changed to read only the catalog, and `check_schema_table()` (Q5). Its errors are already translated. |
+| `SpiralDBTable._connector`, `SpiralDBTables._project_id` | Both classes are internal (neither is in the API reference; `SpiralDBTables` is never handed to a caller). The downstream library reads these only inside wrappers it installs over Orcapod's methods to report reads per project; replacing Orcapod's methods is not a supported extension point, and an accessor would not make it one. | None now. The underlying need, observing reads per project, is better served by a supported read hook: ITL-2320 (Q7). |
 | Module attributes `sp` and `_list_dataset` (replaced to serve a local copy) | A test and development substitution of the service. | None now. A supported way to give a connector a stand-in client is a separate design (section 6). |
-| `CachedFunctionPod` | Not exported; how a node caches is internal. | `FunctionJobNode.result_database`, `PipelineJob.written_databases()`. |
+| `CachedFunctionPod` | Not exported; how a node caches is internal. | `FunctionJobNode.result_database`. |
 
-## 5. Open questions
+## 5. Questions and their answers (2026-12-15)
+
+Each question as proposed, with the developer's answer.
 
 **Q1. How to load from checked text.** The library reads a publication's text, checks it,
-then loads that very text (so what it checked is what runs). Options:
-(a) `PipelineRepository.saved_job_text(name, ver)` plus `PipelineRepository.load_text(text, ...)`
-(proposed);
-(b) `PipelineRepository.load(name, ver, ..., expected_text=...)`, which refuses when the stored
-text differs, so the publication record is attached;
-(c) let `PipelineJob.load` take a text stream as well as a path (no repository rules: the
-caller loses the reuse of the repository database and the reader-credential policy).
-**Recommendation: (a)**; it is the smallest change that keeps the repository's rules, and it
-also serves a saved document from anywhere. If the developer wants the loaded job to carry its
-publication record, (b) instead.
+then loads that very text (so what it checked is what runs). Proposed: (a)
+`PipelineRepository.saved_job_text(name, ver)` plus `PipelineRepository.load_text(text, ...)`;
+(b) `load(..., expected_text=...)`; (c) `PipelineJob.load` taking a text stream.
+**Answer: none of these.** `PipelineRepository.load(name, ver, ..., validator=None)`: Orcapod
+reads the stored document, calls `validator(document)` before rebuilding any source or
+database, then loads exactly that document; a raise rebuilds nothing; the job keeps its
+`publication` record (decision 12).
 
-**Q2. Publishing exactly a checked text.** The library replaces `job._saved_text` on the
-instance so that `publish` stores the document it checked (it strips run restrictions itself
-and publishes with `keep_restrictions=True`). Options: (a) the `saved_text=` keyword on
-`publish`, checked against the job (proposed); (b) no public form: the library calls
-`publish` and compares `saved_job_text` afterwards. **Recommendation: (a)**: it removes the
-monkeypatch and keeps the check inside Orcapod. If the developer prefers a smaller surface,
-(b) needs no Orcapod change beyond Q1's `saved_job_text`.
+**Q2. Publishing exactly a checked text.** Proposed: (a) a `saved_text=` keyword on
+`publish`, checked against the job; (b) no public form. **Answer:**
+`publish(job, ..., validator=None)`: Orcapod builds the document it will store, calls
+`validator(document)`, then stores exactly that document; a raise publishes nothing and
+propagates unchanged (decision 12). The validator and the store are one step, so a change to
+the job after the check (a rebind) changes nothing stored.
 
-**Q3. Annotating a refused SpiralDB read.** Options: (a) `SourceTooLargeError.source`, the
-source whose read was refused (`None` when raised elsewhere), and the caller adds a note
-(proposed); (b) attributes `project_id`, `dataset`, `table_name` on the error, specific to
-SpiralDB (a SpiralDB subclass, as `SpiralDBScanTooLargeError` is); (c) a process-wide hook to
-add advice. **Recommendation: (a)**: one general attribute, and the source's new properties
-give the location. It requires the library to catch at its own boundary rather than replace
-the builder; it reads through job runs it starts itself, so it can.
+**Q3. Annotating a refused SpiralDB read.** Proposed: (a) `SourceTooLargeError.source`;
+(b) SpiralDB-specific attributes on the error; (c) a process-wide hook. **Answer:** a
+SpiralDB error family beside `SpiralDBTableSource`, exported from `orcapod.sources`:
+`SpiralDBReadTooLargeError(ValueError)` with a read-only `source` (always set), and its
+subclasses `SpiralDBTooManyRowsError` (what `SourceTooLargeError` was) and
+`SpiralDBScanTooLargeError` (moved from `orcapod.errors`, re-parented).
+`SourceTooLargeError` is removed with no alias: it was SpiralDB-only, recently added and
+barely used. The caller adds its advice with `add_note` (decision 13).
 
-**Q4. Pending flush databases.** The library treats them apart from `written_databases` because
-a publication and a load-only run leave them out. Options: (a) a separate
-`pending_flush_databases` property (proposed); (b) include them in
-`written_databases(load_only=False)` only. **Recommendation: (a)**: two plain answers, and
-`written_databases` stays a function of the job's wiring.
+**Q4. Pending flush databases.** Proposed: a separate `pending_flush_databases` property
+beside `written_databases`. **Answer: both dropped** (decision 10): the destination policy is
+the caller's, and "everything a run writes" is not a defined property. ITL-2321 designs a
+write-destination policy.
 
-**Q5. Listing a dataset's tables without reading rows.** `get_table_names()` today reads the
-schema table to warn about tables it records that the dataset no longer holds, and refuses a
-writable connector. Options: (a) change `get_table_names()` to read only the catalog and move
-the consistency warning to where the schema table is read anyway (proposed); (b) a new
-`catalog_table_names()` beside it. **Recommendation: (a)**: one listing method; the warning
-is a consistency check, not part of listing. A writable connector keeps refusing (its
-listing is `ConnectorArrowDatabase.list_table_paths()`).
+**Q5. Listing a dataset's tables without reading rows.** Proposed: (a) change
+`get_table_names()` to read only the catalog and move the consistency warning to where the
+schema table is read anyway; (b) a new `catalog_table_names()`. **Answer: (a)**, with the
+consistency check as a new public method, `check_schema_table()`, run only where the
+schema table is read anyway, never on a plain listing (decision 6). As implemented, a table
+open keeps refusing an incomplete schema table and the gone-table warning comes only from
+an explicit `check_schema_table()`, since it needs a listing a table open does not make (the
+implementation notes; for confirmation in review).
 
-**Q6. `FunctionJobNode.ephemeral_result_database` is a writable public attribute.** Assigning it
-directly bypasses `set_ephemeral_database` (which also rebuilds the pod that writes it).
-**Recommendation:** make it a read-only property with the same name, in this issue (a
-pre-0.4.0 change; no alias needed since the name stays).
+**Q6. `FunctionJobNode.ephemeral_result_database` is a writable public attribute.**
+**Answer:** made a read-only property with the same name, set only through
+`set_ephemeral_database`.
 
-**Q7. Per-project read reporting.** Exposing `project_id` on the internal `SpiralDBTable` and
-`SpiralDBTables` would let the library keep wrapping Orcapod's methods, which no accessor makes
-safe. **Recommendation:** expose nothing on these two classes; file a follow-up issue for a
-supported read observer (for example an observer on the connector called around each catalog
-call, lookup and scan with the project and dataset). Until then the library keeps its
-wrappers at its own risk.
+**Q7. Per-project read reporting.** **Answer:** nothing exposed on `SpiralDBTable` and
+`SpiralDBTables`. Read observers are ITL-2320 (general, through connector protocol methods).
 
-**Q8. `DerivedSource.origin` beside `stored_result_origin`.** **Recommendation:** keep both:
-`stored_result_origin` has a specific meaning for slot binding (it resolves a reopened reader
-and is `None` for a root origin). Document `origin` as "what was given", the other as "the
-stored-result node, if any".
+**Q8. `DerivedSource.origin` beside `stored_result_origin`.** **Answer:** keep both, as they
+are; ITL-2318 reconsiders `stored_result_origin` and `restored_result_origin` later.
 
-**Q9. Normalized service addresses.** The library compares addresses after
-`normalize_service_address` (a public-by-name function of the connector module).
-**Recommendation:** have `service_address()` (connector and source) return the normalized form,
-so two spellings of one address compare equal without a helper; say so in the docstring.
+**Q9. Normalized service addresses.** **Answer:** yes: `service_address()` returns the
+normalized address, on the source and on `SpiralDBKeyedConnector`, and both docstrings say
+so.
 
 ## 6. Out of scope (observed in passing)
 
