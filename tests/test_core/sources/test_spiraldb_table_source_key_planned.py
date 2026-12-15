@@ -984,3 +984,42 @@ class TestARefusalAtPlanning:
             _keys(pa.Table.from_batches(batches))
             == [(h, p, u) for h, p, u in _all_keys() if u in (1, 3)][:5]
         )
+
+
+class TestNarrowingCost:
+    """A key-planned read builds each membership's values once, whatever the number of
+    its pieces (ITL-2319, review: the narrowing rescanned every membership per piece)."""
+
+    @staticmethod
+    def _built(monkeypatch: pytest.MonkeyPatch, project: Any, piece_rows: int) -> int:
+        """Return how many arrays of the whole tuple membership (all its pairs) one
+        marked read builds; a piece builds only its own, narrowed values."""
+        forget_key_planned_tables()
+        mark_key_planned(project.table_id, piece_rows)
+        original = connector_module._membership_values  # pyright: ignore[reportPrivateUsage]  # the test is about it
+        calls: list[int] = []
+
+        def counting(values: tuple[object, ...], arrow_type: pa.DataType) -> Any:
+            calls.append(len(values))
+            return original(values, arrow_type)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(connector_module, "_membership_values", counting)
+            table = (
+                _source()
+                .where(
+                    cols("version", "probe").is_in(_PAIRS),
+                    col("unit").is_in([3, 1]),
+                )
+                .as_table()
+            )
+        assert _keys(table) == [(h, p, u) for h, p, u in _all_keys() if u in (1, 3)]
+        return sum(count == len(_PAIRS) for count in calls)
+
+    def test_the_arrays_built_do_not_grow_with_the_pieces(self, project, monkeypatch):
+        one_piece_per_leading_value = self._built(monkeypatch, project, 1_024)
+        one_piece_per_key = self._built(monkeypatch, project, 1)
+
+        assert one_piece_per_key == one_piece_per_leading_value
+        # Built for the read, once per column of the tuple membership; never per piece.
+        assert one_piece_per_key <= 2 * len(("version", "probe"))

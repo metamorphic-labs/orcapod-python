@@ -2001,25 +2001,93 @@ _NARROWABLE_KEY_TYPES: tuple[Callable[[pa.DataType], bool], ...] = (
 value (``_narrowed_to_keys``); a membership of any other type is sent whole."""
 
 
-def _held_values(values: tuple[object, ...], held: Any) -> list[bool] | None:
-    """Return which of ``values`` the key column ``held`` holds, or ``None`` when its
-    type is not compared here (``_NARROWABLE_KEY_TYPES``).
+class _Narrowing(NamedTuple):
+    """The memberships of key columns a key-planned read narrows to each piece's keys
+    (``_narrowed_to_keys``), their values built once per read (ITL-2319).
+
+    Attributes:
+        terms: By position in the read's terms, each membership's values as an array
+            of its key column's type.
+        tuples: By position in the read's tuple memberships of key columns only, each
+            column's values (in the tuples' order) as an array, ``None`` for a column
+            whose type is not compared here.
+    """
+
+    terms: dict[int, pa.Array[Any]]
+    tuples: dict[int, list[pa.Array[Any] | None]]
+
+
+def _narrowable(arrow_type: pa.DataType) -> bool:
+    """Return whether a key column of ``arrow_type`` is compared by value with a piece's
+    keys (``_NARROWABLE_KEY_TYPES``)."""
+    return any(test(arrow_type) for test in _NARROWABLE_KEY_TYPES)
+
+
+def _narrowing(
+    terms: Sequence[_ScanTerm], tuples: Sequence[_ScanTuple], keys: pa.Table
+) -> _Narrowing:
+    """Return the memberships of key columns that each piece narrows, their values
+    built once for the whole read (ITL-2319).
 
     Args:
-        values: A membership's validated values of the column.
-        held: The column's values of a piece's keys.
+        terms: The read's terms.
+        tuples: The read's tuple memberships.
+        keys: The read's matching keys, one column per key column.
     """
-    if isinstance(held, pa.ChunkedArray):
-        held = held.combine_chunks()
-    if not any(test(held.type) for test in _NARROWABLE_KEY_TYPES):
-        return None
+    names = set(keys.column_names)
+    by_term: dict[int, pa.Array[Any]] = {}
+    for position, term in enumerate(terms):
+        if term.operator == "is_in" and term.column in names:
+            arrow_type = keys.schema.field(term.column).type
+            if _narrowable(arrow_type):
+                by_term[position] = _membership_values(term.values, arrow_type)
+    by_tuple: dict[int, list[pa.Array[Any] | None]] = {}
+    for position, scan_tuple in enumerate(tuples):
+        if not set(scan_tuple.columns) <= names:
+            continue
+        arrays: list[pa.Array[Any] | None] = []
+        for index, column in enumerate(scan_tuple.columns):
+            arrow_type = keys.schema.field(column).type
+            arrays.append(
+                _membership_values(
+                    tuple(row[index] for row in scan_tuple.rows), arrow_type
+                )
+                if _narrowable(arrow_type)
+                else None
+            )
+        if any(array is not None for array in arrays):
+            by_tuple[position] = arrays
+    return _Narrowing(by_term, by_tuple)
+
+
+def _held_positions(
+    masks: Sequence[pa.Array[Any] | None], count: int
+) -> list[int] | None:
+    """Return the positions every mask of ``masks`` holds (a null is no hold), or
+    ``None`` when no mask is given.
+
+    Args:
+        masks: One mask per compared column, ``None`` for a column not compared.
+        count: The values each mask covers.
+    """
     compute: Any = pc
-    members = _membership_values(values, held.type)
-    return cast("list[bool]", compute.is_in(members, value_set=held).to_pylist())
+    combined: Any = None
+    for mask in masks:
+        if mask is None:
+            continue
+        mask = compute.fill_null(mask, False)
+        combined = mask if combined is None else compute.and_(combined, mask)
+    if combined is None:
+        return None
+    assert len(combined) == count
+    return cast("list[int]", compute.indices_nonzero(combined).to_pylist())
 
 
 def _narrowed_to_keys(
-    terms: Sequence[_ScanTerm], tuples: Sequence[_ScanTuple], keys: pa.Table
+    terms: Sequence[_ScanTerm],
+    tuples: Sequence[_ScanTuple],
+    narrowing: _Narrowing,
+    keys: pa.Table,
 ) -> tuple[list[_ScanTerm], list[_ScanTuple]]:
     """Return a read's conditions for a key-planned piece: each membership of a key
     column, and each tuple membership of key columns only, keeps the values the piece's
@@ -2028,39 +2096,45 @@ def _narrowed_to_keys(
     Every key of the piece meets every condition on key columns, and a row inside the
     piece's key range that meets them is one of its keys: so a value no key of the
     piece holds selects no row of the piece, and the piece reads the same rows. A
-    smaller piece then gives SpiralDB fewer values to plan key ranges from.
+    smaller piece then gives SpiralDB fewer values to plan key ranges from. The values
+    are compared in Arrow, against arrays built once per read (``_narrowing``).
 
     Args:
         terms: The read's terms.
         tuples: The read's tuple memberships.
+        narrowing: The memberships narrowed, from ``_narrowing``.
         keys: The piece's keys, one column per key column.
     """
-    narrowed_terms: list[_ScanTerm] = []
-    for term in terms:
-        if term.operator == "is_in" and term.column in keys.column_names:
-            held = _held_values(term.values, keys.column(term.column))
-            if held is not None:
-                term = term._replace(
-                    values=tuple(v for v, h in zip(term.values, held) if h),
-                    literals=tuple(v for v, h in zip(term.literals, held) if h),
-                )
-        narrowed_terms.append(term)
-    narrowed_tuples: list[_ScanTuple] = []
-    for scan_tuple in tuples:
-        if set(scan_tuple.columns) <= set(keys.column_names):
-            kept = [True] * len(scan_tuple.rows)
-            for position, column in enumerate(scan_tuple.columns):
-                held = _held_values(
-                    tuple(row[position] for row in scan_tuple.rows),
-                    keys.column(column),
-                )
-                if held is not None:
-                    kept = [k and h for k, h in zip(kept, held)]
-            scan_tuple = scan_tuple._replace(
-                rows=tuple(r for r, k in zip(scan_tuple.rows, kept) if k),
-                literals=tuple(r for r, k in zip(scan_tuple.literals, kept) if k),
-            )
-        narrowed_tuples.append(scan_tuple)
+    compute: Any = pc
+
+    def held_by(members: pa.Array[Any], column: str) -> pa.Array[Any]:
+        held = keys.column(column).combine_chunks()
+        return compute.is_in(members, value_set=held)
+
+    narrowed_terms = list(terms)
+    for position, members in narrowing.terms.items():
+        term = terms[position]
+        kept = _held_positions([held_by(members, term.column)], len(term.values))
+        assert kept is not None
+        narrowed_terms[position] = term._replace(
+            values=tuple(term.values[i] for i in kept),
+            literals=tuple(term.literals[i] for i in kept),
+        )
+    narrowed_tuples = list(tuples)
+    for position, arrays in narrowing.tuples.items():
+        scan_tuple = tuples[position]
+        kept = _held_positions(
+            [
+                None if members is None else held_by(members, column)
+                for members, column in zip(arrays, scan_tuple.columns, strict=True)
+            ],
+            len(scan_tuple.rows),
+        )
+        assert kept is not None
+        narrowed_tuples[position] = scan_tuple._replace(
+            rows=tuple(scan_tuple.rows[i] for i in kept),
+            literals=tuple(scan_tuple.literals[i] for i in kept),
+        )
     return narrowed_terms, narrowed_tuples
 
 
@@ -2720,6 +2794,7 @@ class SpiralDBTable:
         if after is not None:
             start = _key_position(keys, key_columns, after, 0, keys.num_rows) + 1
         plan = _plan_read(terms, tuples, key_columns, reading, columns, ranged=False)
+        narrowing = _narrowing(terms, tuples, keys)
         # The keys as SpiralDB stores them, for the pieces' key bounds.
         bounds = [
             keys.column(column).combine_chunks().cast(found.field(column).type)
@@ -2742,7 +2817,7 @@ class SpiralDBTable:
                 # keys hold: a smaller piece sends SpiralDB fewer values to plan key
                 # ranges from (ITL-2319).
                 piece_terms, piece_tuples = _narrowed_to_keys(
-                    terms, tuples, keys.slice(first, stop - first)
+                    terms, tuples, narrowing, keys.slice(first, stop - first)
                 )
                 piece_plan = _plan_read(
                     piece_terms,
