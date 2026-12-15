@@ -11,7 +11,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 from collections.abc import Iterator
-from typing import Any
+from typing import Any, cast
 
 import pyarrow as pa
 import pytest
@@ -472,10 +472,13 @@ def double(x: int) -> int:
     return 2 * x
 
 
-def _saved_where(document: str) -> object:
+def _saved_where(document: str) -> dict[str, object]:
     """The ``where`` mapping the one saved source of ``document`` records."""
-    (config,) = json.loads(document)["bindings"]["sources"].values()
-    return config["where"]
+    sources = cast(
+        "dict[str, dict[str, object]]", json.loads(document)["bindings"]["sources"]
+    )
+    (config,) = sources.values()
+    return cast("dict[str, object]", config["where"])
 
 
 def test_both_validators_take_the_restriction_policy_into_account(
@@ -586,7 +589,7 @@ class _CountingDatabase(InMemoryArrowDatabase):
     def __init__(self) -> None:
         """Start with no reads counted."""
         super().__init__()
-        self.reads_by_id = 0
+        self.reads_by_id: int = 0
 
     def get_record_by_id(self, *args: Any, **kwargs: Any) -> Any:  # noqa: ANN401 -- passes the base method's arguments and result through
         """Count the read, then read as the base class does."""
