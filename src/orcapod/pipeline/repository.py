@@ -267,6 +267,21 @@ def _validate(validator: Callable[[str], object] | None, document: str) -> None:
         _ = validator(document)
 
 
+def _validate_if_other(
+    validator: Callable[[str], object] | None, candidate: str, stored: str
+) -> None:
+    """Validate ``stored`` too when it is not the candidate the validator passed.
+
+    Publications are told apart by their comparison hash, which leaves out run
+    metadata, so the publication ``publish`` returns can be an equivalent one (stored
+    earlier, or by another publisher that won the version) whose stored document
+    differs from the candidate. Giving that document to the validator as well means
+    every publication ``publish`` returns stores a document the validator passed.
+    """
+    if stored != candidate:
+        _validate(validator, stored)
+
+
 def _document_hash(saved_text: str) -> ContentHash:
     """Hash the saved document in the form publications are compared in.
 
@@ -602,8 +617,8 @@ class PipelineRepository:
                 self._retire_refused_retries(name, {attempted_version: committed})
                 if committed == (job_hash, document_hash):
                     _validate(validator, saved_text)
-                    self._validate_stored(
-                        validator, saved_text, name, attempted_version
+                    _validate_if_other(
+                        validator, saved_text, cast(str, row[_SAVED_JOB])
                     )
                     _ = self._retries.pop(retry_key, None)
                     _ = self._refused_versions.pop(retry_key, None)
@@ -613,10 +628,10 @@ class PipelineRepository:
             original, original_text = retry
             # The document of the earlier attempt is the one stored again.
             _validate(validator, original_text)
-            written = self._write_publication(
+            written, stored = self._write_publication(
                 replace(original, version=version), original_text
             )
-            self._validate_stored(validator, original_text, name, written.version)
+            _validate_if_other(validator, original_text, stored)
             return written
 
         function_nodes = tuple(
@@ -639,8 +654,8 @@ class PipelineRepository:
             description=description,
         )
         _validate(validator, saved_text)
-        written = self._write_publication(publication, saved_text)
-        self._validate_stored(validator, saved_text, name, written.version)
+        written, stored = self._write_publication(publication, saved_text)
+        _validate_if_other(validator, saved_text, stored)
         return written
 
     def _validate_stored(
@@ -650,34 +665,34 @@ class PipelineRepository:
         name: tuple[str, ...],
         version: int,
     ) -> None:
-        """Validate the stored document of the publication ``publish`` returns.
+        """Validate the stored document of an existing equivalent publication.
 
-        Publications are told apart by their comparison hash, which leaves out run
-        metadata, so the publication returned can be an equivalent one (stored
-        earlier, or by another publisher that won the version) whose stored document
-        differs from the candidate the validator passed. That stored document is then
-        given to the validator too, so every publication ``publish`` returns stores a
-        document the validator passed. Nothing is read without a validator.
+        Used where ``publish`` returns the latest publication without writing, whose
+        metadata row carries no saved document: it is read here, and only when a
+        validator is given (see ``_validate_if_other``).
         """
         if validator is None:
             return
         rows = self._publication_rows(name, version)
         if rows is None or not rows.num_rows:
             return
-        stored = cast(str, rows[_SAVED_JOB][0].as_py())
-        if stored != candidate:
-            _validate(validator, stored)
+        _validate_if_other(validator, candidate, cast(str, rows[_SAVED_JOB][0].as_py()))
 
     def _write_publication(
         self, publication: PipelinePublication, saved_text: str
-    ) -> PipelinePublication:
-        """Stage one candidate and resolve its outcome from committed storage."""
+    ) -> tuple[PipelinePublication, str]:
+        """Stage one candidate and resolve its outcome from committed storage.
+
+        Returns the committed publication and the document its row stores, read by
+        the readback that resolved the write (the candidate's, or an equivalent one
+        another publisher stored first at that version).
+        """
         with _publication_write_lock:
             return self._write_publication_now(publication, saved_text)
 
     def _write_publication_now(
         self, publication: PipelinePublication, saved_text: str
-    ) -> PipelinePublication:
+    ) -> tuple[PipelinePublication, str]:
         """Write one candidate while holding the process's publication lock."""
         record_id = self._record_id(publication.name, publication.version)
         document_hash = _document_hash(saved_text).to_string()
@@ -779,7 +794,7 @@ class PipelineRepository:
             raise PipelinePublicationConflictError(
                 f"{location} was written by another publisher. Publish again to retry."
             )
-        return _publication_from_row(row)
+        return _publication_from_row(row), cast(str, row[_SAVED_JOB])
 
     def _retire_refused_retries(
         self,

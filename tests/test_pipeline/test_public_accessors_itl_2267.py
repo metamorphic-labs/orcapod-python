@@ -505,3 +505,33 @@ def test_a_publisher_that_wins_the_version_has_its_document_validated() -> None:
     assert publication.version == 1
     assert seen == [candidate, winner_text]
     assert [p.version for p in ours.list_versions(NAME)] == [1]
+
+
+class _CountingDatabase(InMemoryArrowDatabase):
+    """An in-memory database that counts reads of a record by id."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.reads_by_id = 0
+
+    def get_record_by_id(self, *args: Any, **kwargs: Any) -> Any:  # noqa: ANN401 -- passes the base method's arguments and result through
+        """Count the read, then read as the base class does."""
+        self.reads_by_id += 1
+        return super().get_record_by_id(*args, **kwargs)
+
+
+def test_a_written_publication_is_validated_from_its_readback() -> None:
+    """The write's own readback gives the stored document the validator sees: a
+    publish that writes reads storage no more with a validator than without, so a
+    read after the write is resolved cannot fail a committed publication."""
+    counts: list[int] = []
+    for validator in (None, _ignore):
+        store = _CountingDatabase()
+        repository = PipelineRepository(store)
+        _ = repository.publish(_job(InMemoryArrowDatabase()), NAME, validator=validator)
+        counts.append(store.reads_by_id)
+    assert counts[0] == counts[1]
+
+
+def _ignore(document: str) -> None:
+    """A validator that accepts every document."""
