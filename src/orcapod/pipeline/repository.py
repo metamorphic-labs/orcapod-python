@@ -602,7 +602,9 @@ class PipelineRepository:
                 self._retire_refused_retries(name, {attempted_version: committed})
                 if committed == (job_hash, document_hash):
                     _validate(validator, saved_text)
-                    self._validate_stored(validator, saved_text, name, attempted_version)
+                    self._validate_stored(
+                        validator, saved_text, name, attempted_version
+                    )
                     _ = self._retries.pop(retry_key, None)
                     _ = self._refused_versions.pop(retry_key, None)
                     return _publication_from_row(row)
