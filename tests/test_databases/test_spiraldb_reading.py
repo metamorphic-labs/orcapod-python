@@ -209,6 +209,49 @@ def test_local_membership_checks_nullability_after_remaining_limit(
             list(connector.scan_batches("units", where=condition, limit=2))
 
 
+def test_a_key_planned_read_checks_nullability_after_remaining_limit(
+    project: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A marked table's pieces validate only the rows the limit keeps (ITL-2026)."""
+    from orcapod.databases.spiraldb_keyed.key_planned import mark_key_planned
+
+    monkeypatch.setattr(fake, "scan_batch_rows", 10)
+    written = pa.schema(
+        [
+            pa.field("k", pa.int64(), False),
+            pa.field("j", pa.int64(), False),
+            pa.field("w", pa.int64(), False),
+            pa.field("z", pa.float64(), False),
+        ]
+    )
+    keys = [written.field("k"), written.field("j")]
+    table = project.create_table("default.nulls", key_schema=keys)
+    rows: dict[str, list[Any]] = {
+        "k": [1, 1],
+        "j": [1, 2],
+        "w": [7, 7],
+        "z": [1.0, 2.0],
+    }
+    table.write(pa.Table.from_pydict(rows, schema=written))
+    nullable = pa.schema([*keys, written.field("w"), pa.field("z", pa.float64())])
+    table.write(pa.table({"k": [1], "j": [2], "w": [7], "z": [None]}, schema=nullable))
+    fake.migrate("p", {"nulls": written})
+    mark_key_planned(table.table_id)
+    # Compared here (too many values to push), on a value column: the key scan reads
+    # both keys, and one piece (one leading value) holds both rows.
+    condition = col("w").is_in([7, *range(1_000, 1_513)])
+    with SpiralDBKeyedConnector("p") as connector:
+        read = pa.Table.from_batches(
+            connector.scan_batches("nulls", where=condition, limit=1)
+        )
+        assert read["j"].to_pylist() == [1]
+        pieces = [r for r in fake.count_log + fake.scan_log if r.key_ranges]
+        assert len(pieces) == 1 and pieces[0].rows_read == 2
+
+        with pytest.raises(NullInNonNullableColumnError, match="nulls.*z|z.*nulls"):
+            list(connector.scan_batches("nulls", where=condition, limit=2))
+
+
 # ------------------------------------------------------------ a table that is not recorded
 
 

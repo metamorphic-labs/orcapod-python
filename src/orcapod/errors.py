@@ -141,8 +141,20 @@ class SpiralDBScanEstimateWarning(UserWarning):
 
     Nothing in the restriction fixes or bounds the table's leading key column, and
     SpiralDB gave no estimate of the scan, so ``max_scan_bytes`` cannot be checked:
-    the read goes on (ITL-2259). Issued once per such read. The message names the
+    the read goes on (ITL-2259). A keyed table plans no splits, so SpiralDB gives no
+    estimate for it (ITL-2311). Issued once per such read. The message names the
     leading key column and the remedies.
+    """
+
+
+class SpiralDBKeyPlannedReadError(RuntimeError):
+    """Raised when a SpiralDB read in key-planned pieces cannot finish (ITL-2026).
+
+    A keyed table SpiralDB cannot read in one scan within its request memory budget is
+    read in pieces of matching keys. The read raises this, and never ends as if it were
+    complete, when one key alone is still above the budget, when a piece (or the scan
+    of the key columns) keeps failing after its retries, or when a key column has a type
+    that takes no key range. The message names the table and the key or the piece.
     """
 
 
