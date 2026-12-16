@@ -240,7 +240,9 @@ class TestARefusedRequest:
         assert "limit=20" in message
         assert f"{_PROJECT}/default/large" in message
         assert "no limit reads this table" in message
-        assert isinstance(raised.value.__cause__, fake_spiral_sdk.SpiralError)
+        # The key-planned fallback was tried too: its key scan was refused.
+        assert isinstance(raised.value.__cause__, SpiralDBKeyPlannedReadError)
+        assert isinstance(raised.value.__cause__.__cause__, fake_spiral_sdk.SpiralError)
 
     def test_a_refusal_after_rows_says_how_many_read(self, project, monkeypatch):
         # Requests that go on after a row are refused: 20, 10 and 5 rows are
@@ -259,6 +261,33 @@ class TestARefusedRequest:
             SpiralDBScanTooLargeError, match=r"ask for fewer rows \(2 were read"
         ):
             _read(20)
+
+    def test_a_key_without_key_ranges_never_goes_on_after_a_row(self, project, budget):
+        # Review finding: a float key takes no key bound, so after the refusals of 20
+        # and 10 rows and a read of 5, the read stops instead of sending a bound.
+        floats = fake_spiral_sdk.ExternalProject(_PROJECT).create_table(
+            "default.floats", key_schema=pa.schema([("x", pa.float64())])
+        )
+        for generation in range(_WRITES):
+            floats.write(
+                pa.table(
+                    {
+                        "x": pa.array([float(i) for i in range(30)], pa.float64()),
+                        "gen": pa.array([generation] * 30, pa.int64()),
+                    }
+                )
+            )
+        fake_spiral_sdk.scan_log.clear()
+
+        with SpiralDBKeyedConnector(_PROJECT, "default") as connector:
+            batches = connector.lookup_table("floats").scan_batches(limit=20)
+            with pytest.raises(
+                SpiralDBScanTooLargeError,
+                match=r"ask for fewer rows \(5 were read before the refusal\)",
+            ):
+                list(batches)
+
+        assert all(r.key_ranges is None for r in fake_spiral_sdk.scan_log)
 
     def test_another_failure_is_raised_and_not_retried(self, project, monkeypatch):
         calls: list[int] = []
@@ -284,6 +313,86 @@ class TestARefusedRequest:
         assert _keys(rows) == _first_keys(20)
         assert rows["gen"].to_pylist() == [_WRITES - 1] * 20
         assert len({r.version for r in fake_spiral_sdk.scan_log}) == 1
+
+
+def _refuse_direct_requests(
+    monkeypatch: pytest.MonkeyPatch, *, first_hands_out: bool = False
+) -> None:
+    """Make SpiralDB refuse every direct request of whole rows (no key range, or one
+    open at its end) at planning, while a scan of the key columns and a piece (a
+    closed key range) read. With ``first_hands_out`` the first direct request hands
+    out one batch, then is refused during the read."""
+    scan = fake_spiral_sdk.FakeKeyedTable.scan
+    calls: list[int] = []
+
+    def refusing(self: Any, columns: Any = None, **kwargs: Any) -> Any:
+        ranges = kwargs.get("key_ranges")
+        key_only = columns is not None and set(columns) <= set(self.key_columns)
+        direct = not key_only and (not ranges or ranges[0].end is None)
+        if direct:
+            calls.append(1)
+            if first_hands_out and len(calls) == 1:
+                planned = scan(self, columns, **kwargs)
+                planned._refused = True  # pyright: ignore[reportPrivateUsage]
+                return planned
+            raise fake_spiral_sdk.SpiralError(fake_spiral_sdk._PLANNING_REFUSAL)  # pyright: ignore[reportPrivateUsage]
+        return scan(self, columns, **kwargs)
+
+    monkeypatch.setattr(fake_spiral_sdk.FakeKeyedTable, "scan", refusing)
+
+
+class TestTheKeyPlannedFallback:
+    def test_a_refused_one_row_request_reads_on_in_pieces(self, project, monkeypatch):
+        _refuse_direct_requests(monkeypatch)
+
+        rows = _read(20)
+
+        assert _keys(rows) == _first_keys(20)
+        assert rows["gen"].to_pylist() == [_WRITES - 1] * 20
+        # The key scan stops at the limit.
+        (key_scan,) = _key_scans()
+        assert key_scan.limit == 20
+
+    def test_the_pieces_skip_the_rows_already_handed_out(self, project, monkeypatch):
+        _refuse_direct_requests(monkeypatch, first_hands_out=True)
+
+        rows = _read(20)
+
+        assert _keys(rows) == _first_keys(20)
+
+    def test_the_fallback_neither_reads_nor_sets_the_mark(self, project, monkeypatch):
+        _refuse_direct_requests(monkeypatch)
+        mark_key_planned(project.table_id, 1)
+
+        rows = _read(20)
+
+        assert _keys(rows) == _first_keys(20)
+        # Pieces of the first size, not the marked one: one piece per leading value.
+        pieces = [r for r in fake_spiral_sdk.scan_log if r.key_ranges]
+        assert len(pieces) == 1
+        assert key_planned_piece_rows(project.table_id) == 1
+
+    def test_the_fallback_marks_nothing_when_a_piece_is_refused(
+        self, project, monkeypatch
+    ):
+        _refuse_direct_requests(monkeypatch)
+        monkeypatch.setattr(fake_spiral_sdk, "fragment_row_budget", 12)
+
+        rows = _read(20)
+
+        assert _keys(rows) == _first_keys(20)
+        assert key_planned_piece_rows(project.table_id) is None
+
+    def test_a_refused_key_scan_raises_the_too_large_error(self, project, monkeypatch):
+        # Every request of 9 rows or more is refused, key scans included, and so is
+        # every direct request: no route reads 20 rows.
+        _refuse_direct_requests(monkeypatch)
+        monkeypatch.setattr(fake_spiral_sdk, "limited_row_budget", 8)
+
+        with pytest.raises(SpiralDBScanTooLargeError, match="limit=20") as raised:
+            _read(20)
+
+        assert isinstance(raised.value.__cause__, SpiralDBKeyPlannedReadError)
 
 
 class TestTheKeyPlannedMark:

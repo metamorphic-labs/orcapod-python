@@ -15,15 +15,20 @@ the table's latest version:
 4. the same with the table marked as key planned: still no key scan;
 5. ``head(LIMIT)`` of an unrestricted source, and its note;
 6. the migration script's first-rows read (``first_rows_digest``), against the hash of
-   the rows of step 3.
+   the table's first ``FIRST_ROWS`` rows read in one request without a limit's
+   halving.
 
-Every line printed passes through ``redact`` (no project, dataset, table name or id).
-The table is dropped at the end, also after a failure, and the drop is checked.
-Standard error names the table each run creates and drops, for a manual drop after a
-crash; the committed output is standard output only.
+Steps 3 to 6 each must make at least one direct request and no key scan. The run
+shows a budget retry only when step 1 is refused for the budget and step 3 made more
+than one request; otherwise it says the retry was not shown (the run still checks
+the rows). Every line printed passes through ``redact`` (no project, dataset, table
+name or id). The table is dropped at the end, also after a failure, and the drop is
+checked: only SpiralDB's "resource not found" counts as gone. A failed drop or an
+inconclusive check fails the run. Standard error names the table each run creates and
+drops, for a manual drop after a crash; the committed output is standard output only.
 
-Usage (from the repository root, with a workload sign-in in the environment and the
-test project's id in ``PROBE_PROJECT``)::
+Usage, from the repository root, with a workload sign-in in the environment and the
+test project's id in ``PROBE_PROJECT``:
 
     uv run --extra spiraldb python docs/dev/scripts/itl-2331/acceptance_first_rows.py
 """
@@ -51,6 +56,7 @@ from orcapod.databases.spiraldb_keyed import connector as connector_module
 from orcapod.databases.spiraldb_keyed.connector import (
     _http_drop_keyed_table,  # pyright: ignore[reportPrivateUsage]
     _service_address,  # pyright: ignore[reportPrivateUsage]
+    is_request_budget_refusal,
 )
 from orcapod.databases.spiraldb_keyed.key_planned import (
     forget_key_planned_tables,
@@ -67,6 +73,8 @@ VALUE_BYTES = int(os.environ.get("PROBE_VALUE_BYTES", str(1024 * 1024)))
 WRITES = int(os.environ.get("PROBE_WRITES", "12"))
 LIMIT = int(os.environ.get("PROBE_LIMIT", "20"))
 _SCRIPT = Path(__file__).parents[4] / "scripts" / "migrate_spiral_schemas.py"
+_NOT_FOUND = "resource not found"
+"""What spiral-sdk 0.16.80 says, in a ``SpiralError``, for a table id that is gone."""
 
 _SECRETS: list[str] = []
 # Every check that failed; the script exits with status 1 after cleanup when any did.
@@ -90,6 +98,7 @@ class _Say(logging.Handler):
     """Prints Orcapod's log records through ``say``."""
 
     def emit(self, record: logging.LogRecord) -> None:
+        """Print one record."""
         say(f"  log {record.levelname}: {record.getMessage()}")
 
 
@@ -123,6 +132,7 @@ class _Requests:
     """Records each request of a first-rows read (its limit) and each key scan."""
 
     def __init__(self) -> None:
+        """Wrap the connector's request and key-scan methods to record their calls."""
         self.first_rows: list[int] = []
         self.key_scans = 0
         table_class: Any = connector_module.SpiralDBTable
@@ -133,17 +143,20 @@ class _Requests:
         def first_rows_batches(
             handle: Any, table: Any, plan: Any, after: Any, limit: int
         ) -> Any:
+            """Record one request of a first-rows read, then make it."""
             requests.first_rows.append(limit)
             return requests._first(handle, table, plan, after, limit)
 
-        def key_scan(table: Any, *args: Any, **kwargs: Any) -> Any:
+        def key_scan(handle: Any, *args: Any, **kwargs: Any) -> Any:
+            """Record one key scan, then make it."""
             requests.key_scans += 1
-            return requests._key_scan(table, *args, **kwargs)
+            return requests._key_scan(handle, *args, **kwargs)
 
         table_class._first_rows_batches = first_rows_batches
         table_class._key_scan = key_scan
 
     def reset(self) -> None:
+        """Forget the calls recorded."""
         self.first_rows = []
         self.key_scans = 0
 
@@ -154,27 +167,42 @@ def timed(
     requests: _Requests,
     *,
     expect_error: bool = False,
-) -> Any:
-    """Run one read, timing it, and print one line about it; a failure that is not
-    expected is recorded in ``_FAILURES``."""
+    direct: bool = False,
+) -> tuple[Any, BaseException | None]:
+    """Run one read, timing it, and print one line about it.
+
+    Args:
+        label: What the read is, for the line printed.
+        run: The read.
+        requests: The recorder of requests and key scans, reset first.
+        expect_error: Whether the read may fail; any other failure is recorded in
+            ``_FAILURES``.
+        direct: Whether the read must make at least one direct request of the first
+            rows and no key scan; a read that does not is recorded in ``_FAILURES``.
+
+    Returns:
+        The read's result (``None`` when it failed) and its error, if any.
+    """
     requests.reset()
     start = time.perf_counter()
-    error = None
+    error: BaseException | None = None
     result = None
     try:
         result = run()
     except Exception as exc:  # noqa: BLE001 - acceptance reports every failure
-        error = f"{type(exc).__name__}: {exc}"
+        error = exc
     seconds = time.perf_counter() - start
     rows = result.num_rows if isinstance(result, pa.Table) else "-"
     say(
         f"[{label}] rows={rows} seconds={seconds:.2f} "
         f"first_rows_requests={requests.first_rows} key_scans={requests.key_scans}"
-        + (f" ERROR={error}" if error else "")
+        + (f" ERROR={type(error).__name__}: {error}" if error is not None else "")
     )
     if error is not None and not expect_error:
-        _FAILURES.append(f"{label}: {error}")
-    return result
+        _FAILURES.append(f"{label}: {type(error).__name__}: {error}")
+    if direct and (not requests.first_rows or requests.key_scans):
+        _FAILURES.append(f"{label}: not read by direct requests alone")
+    return result, error
 
 
 def first_keys(n: int) -> list[tuple[str, int, int]]:
@@ -188,8 +216,11 @@ def first_keys(n: int) -> list[tuple[str, int, int]]:
 
 
 def check_rows(label: str, table: pa.Table | None) -> None:
-    """Check the rows of a read: the first ``LIMIT`` keys, in key order, once each,
-    with the value of the write that holds each key."""
+    """Check the rows of a read.
+
+    They must be the first ``LIMIT`` keys, in key order, once each, with the value of
+    the write that holds each key; a failed check is recorded in ``_FAILURES``.
+    """
     if table is None:
         return
     keys = list(
@@ -228,6 +259,177 @@ def migration_tool() -> Any:
     return module
 
 
+def measure(project_id: str, dataset: str, name: str, table: Any) -> None:
+    """Write the table, then take the measurements (steps 1 to 6)."""
+    table_id = str(table.resource_id)
+    requests = _Requests()
+    total = HASHES * PROBES_PER_HASH * UNITS
+    say(
+        f"table: key (version string, probe int64, unit int64), {total} rows, v = "
+        f"{VALUE_BYTES:,} random bytes, about {total * VALUE_BYTES / 2**20:.0f} MiB "
+        f"of values, written in {WRITES} overlapping writes (write w holds the "
+        f"units equal to w mod {WRITES}); limit {LIMIT}"
+    )
+    for write in range(WRITES):
+        start = time.perf_counter()
+        table = table.append(rows_for(write))
+        say(f"write {write + 1}: {time.perf_counter() - start:.1f} s")
+
+    _, legacy_error = timed(
+        f"1. SDK: one scan of every column, limit={LIMIT}, batch_rows=8192",
+        lambda: sdk_read(table, None, LIMIT),
+        requests,
+        expect_error=True,
+    )
+    legacy_refused = legacy_error is not None and is_request_budget_refusal(
+        legacy_error
+    )
+    if legacy_error is not None and not legacy_refused:
+        _FAILURES.append("1: refused for another reason than the budget")
+    timed(
+        "2. SDK: one scan of the key columns, every row",
+        lambda: sdk_read(table, ["version", "probe", "unit"], None),
+        requests,
+        expect_error=True,
+    )
+
+    def source(**kwargs: Any) -> SpiralDBTableSource:
+        """A source over the table, with no ``max_rows``."""
+        kwargs.setdefault("max_rows", None)
+        return SpiralDBTableSource(
+            project_id, name, dataset=dataset, tag_only_columns=True, **kwargs
+        )
+
+    forget_key_planned_tables()
+    first, _ = timed(
+        f"3. Orcapod limit={LIMIT} as_table()",
+        lambda: source(limit=LIMIT).as_table(),
+        requests,
+        direct=True,
+    )
+    retried = len(requests.first_rows) > 1
+    check_rows("3", first)
+    marked = key_planned_piece_rows(table_id) is not None
+    say(f"  table marked as key planned after 3: {marked}")
+    if marked:
+        _FAILURES.append("3: a read of the first rows marked the table")
+    if legacy_refused and retried:
+        say("  budget retry shown: the scan of 1 was refused, and 3 read on retrying")
+    else:
+        say(
+            "  budget retry NOT shown: the scan of 1 was not refused for the budget, "
+            "or 3 read in one request (a larger PROBE_VALUE_BYTES shows it)"
+        )
+
+    mark_key_planned(table_id)
+    again, _ = timed(
+        f"4. Orcapod limit={LIMIT} as_table(), table marked",
+        lambda: source(limit=LIMIT).as_table(),
+        requests,
+        direct=True,
+    )
+    check_rows("4", again)
+    forget_key_planned_tables()
+
+    holder: dict[str, Any] = {}
+
+    def head() -> pa.Table:
+        """Read ``head(LIMIT)`` and keep its note."""
+        view = source().head(LIMIT)
+        holder["note"] = view.description
+        return view.as_table()
+
+    shown, _ = timed(f"5. Orcapod head({LIMIT})", head, requests, direct=True)
+    check_rows("5", shown)
+    say(f"  head note: {holder.get('note')!r}")
+
+    tool = migration_tool()
+
+    def digest() -> Any:
+        """Return the migration script's digest of the table's first rows."""
+        with SpiralDBKeyedConnector(project_id, dataset) as connector:
+            return tool.first_rows_digest(connector, name)
+
+    found, _ = timed(
+        "6. migration script first_rows_digest", digest, requests, direct=True
+    )
+    # The reference: the first FIRST_ROWS rows of the key-only order, read by one
+    # SDK request per key (a request of one row, which the budget admits).
+    reference_keys = first_keys(tool.FIRST_ROWS)
+    batches = [
+        batch
+        for key in reference_keys
+        for batch in table.scan(
+            None,
+            limit=1,
+            batch_rows=1,
+            key_ranges=[
+                sp.KeyRange(
+                    sp.KeyBound(
+                        (
+                            sp.literal(key[0], pa.string()),
+                            sp.literal(key[1], pa.int64()),
+                            sp.literal(key[2], pa.int64()),
+                        ),
+                        True,
+                    ),
+                    sp.KeyBound(
+                        (
+                            sp.literal(key[0], pa.string()),
+                            sp.literal(key[1], pa.int64()),
+                            sp.literal(key[2], pa.int64()),
+                        ),
+                        True,
+                    ),
+                )
+            ],
+        ).to_reader()
+    ]
+    with SpiralDBKeyedConnector(project_id, dataset) as connector:
+        schema = connector.lookup_table(name).arrow_schema()
+    rows = pa.Table.from_batches(batches).select(schema.names).cast(schema)
+    expected = get_default_context().arrow_hasher.hash_table(rows).to_string()
+    say(
+        f"  digest equals the hash of the first {tool.FIRST_ROWS} rows read key by "
+        f"key: {found == expected}"
+    )
+    if found != expected:
+        _FAILURES.append("6: the digest differs from the rows read key by key")
+
+
+def drop(client: Any, table_id: str) -> None:
+    """Drop the table and check it is gone; a failure is recorded in ``_FAILURES``."""
+    url = (
+        f"{_service_address(client)}/v1/tables/{urllib.parse.quote(table_id, safe='')}"
+    )
+    if not url.startswith("https://"):
+        sys.stderr.write(f"NOT DROPPED (not https) id={table_id}\n")
+        _FAILURES.append("cleanup: the service address is not https; drop by hand")
+        return
+    try:
+        _http_drop_keyed_table(url, client._native.access_token())  # pyright: ignore[reportPrivateUsage]
+    except Exception as exc:  # noqa: BLE001
+        sys.stderr.write(f"DROP FAILED id={table_id}: {exc}\n")
+        say(f"DROP FAILED: {type(exc).__name__}")
+        _FAILURES.append("cleanup: the drop failed; drop by hand")
+        return
+    try:
+        client.keyed_table_by_id(table_id)
+    except sp.SpiralError as exc:
+        gone = _NOT_FOUND in str(exc)
+        verdict = "gone" if gone else f"inconclusive ({type(exc).__name__})"
+    except Exception as exc:  # noqa: BLE001 - anything else proves nothing
+        gone = False
+        verdict = f"inconclusive ({type(exc).__name__})"
+    else:
+        gone = False
+        verdict = "still opens"
+    sys.stderr.write(f"DROPPED id={table_id} check={verdict}\n")
+    say(f"table dropped, open by id: {verdict}")
+    if not gone:
+        _FAILURES.append(f"cleanup: after the drop the table {verdict}; check by hand")
+
+
 def main() -> None:
     """Build the table, take the measurements and drop the table."""
     project_id = os.environ.get("PROBE_PROJECT", "")
@@ -248,111 +450,15 @@ def main() -> None:
     )
     table = client.project(project_id).create_keyed_table(dataset, name, key_schema)
     table_id = str(table.resource_id)
-    _SECRETS.append(table_id)
-    sys.stderr.write(f"CREATED {project_id}.{dataset}.{name} id={table_id}\n")
-    requests = _Requests()
-    total = HASHES * PROBES_PER_HASH * UNITS
     try:
-        say(
-            f"table: key (version string, probe int64, unit int64), {total} rows, v = "
-            f"{VALUE_BYTES:,} random bytes, about {total * VALUE_BYTES / 2**20:.0f} MiB "
-            f"of values, written in {WRITES} overlapping writes (write w holds the "
-            f"units equal to w mod {WRITES}); limit {LIMIT}"
-        )
-        for write in range(WRITES):
-            start = time.perf_counter()
-            table = table.append(rows_for(write))
-            say(f"write {write + 1}: {time.perf_counter() - start:.1f} s")
-
-        timed(
-            f"1. SDK: one scan of every column, limit={LIMIT}, batch_rows=8192",
-            lambda: sdk_read(table, None, LIMIT),
-            requests,
-            expect_error=True,
-        )
-        timed(
-            "2. SDK: one scan of the key columns, every row",
-            lambda: sdk_read(table, ["version", "probe", "unit"], None),
-            requests,
-            expect_error=True,
-        )
-
-        def source(**kwargs: Any) -> SpiralDBTableSource:
-            kwargs.setdefault("max_rows", None)
-            return SpiralDBTableSource(
-                project_id, name, dataset=dataset, tag_only_columns=True, **kwargs
-            )
-
-        forget_key_planned_tables()
-        first = timed(
-            f"3. Orcapod limit={LIMIT} as_table()",
-            lambda: source(limit=LIMIT).as_table(),
-            requests,
-        )
-        check_rows("3", first)
-        marked = key_planned_piece_rows(table_id) is not None
-        say(f"  table marked as key planned after 3: {marked}")
-        if marked:
-            _FAILURES.append("3: a read of the first rows marked the table")
-
-        mark_key_planned(table_id)
-        again = timed(
-            f"4. Orcapod limit={LIMIT} as_table(), table marked",
-            lambda: source(limit=LIMIT).as_table(),
-            requests,
-        )
-        check_rows("4", again)
-        if requests.key_scans:
-            _FAILURES.append("4: a read of the first rows scanned the key columns")
-        forget_key_planned_tables()
-
-        holder: dict[str, Any] = {}
-
-        def head() -> pa.Table:
-            view = source().head(LIMIT)
-            holder["note"] = view.description
-            return view.as_table()
-
-        shown = timed(f"5. Orcapod head({LIMIT})", head, requests)
-        check_rows("5", shown)
-        say(f"  head note: {holder.get('note')!r}")
-
-        tool = migration_tool()
-
-        def digest() -> Any:
-            with SpiralDBKeyedConnector(project_id, dataset) as connector:
-                return tool.first_rows_digest(connector, name)
-
-        found = timed("6. migration script first_rows_digest", digest, requests)
-        if first is not None and tool.FIRST_ROWS == LIMIT:
-            with SpiralDBKeyedConnector(project_id, dataset) as connector:
-                schema = connector.lookup_table(name).arrow_schema()
-            rows = first.select(schema.names).cast(schema)
-            expected = get_default_context().arrow_hasher.hash_table(rows).to_string()
-            say(f"  digest equals the hash of the rows of 3: {found == expected}")
-            if found != expected:
-                _FAILURES.append("6: the digest differs from the rows of 3")
+        _SECRETS.append(table_id)
+        sys.stderr.write(f"CREATED {project_id}.{dataset}.{name} id={table_id}\n")
+        measure(project_id, dataset, name, table)
     except Exception:
         say(traceback.format_exc())
         raise
     finally:
-        url = (
-            f"{_service_address(client)}/v1/tables/"
-            f"{urllib.parse.quote(table_id, safe='')}"
-        )
-        try:
-            _http_drop_keyed_table(url, client._native.access_token())  # pyright: ignore[reportPrivateUsage]
-        except Exception as exc:  # noqa: BLE001
-            sys.stderr.write(f"DROP FAILED id={table_id}: {exc}\n")
-            say(f"DROP FAILED: {type(exc).__name__}")
-        else:
-            try:
-                client.keyed_table_by_id(table_id)
-                gone = False
-            except Exception:  # noqa: BLE001 - any failure to open it means it is gone
-                gone = True
-            sys.stderr.write(f"DROPPED id={table_id} gone={gone}\n")
-            say(f"table dropped, open by id fails: {gone}")
+        drop(client, table_id)
 
 
 if __name__ == "__main__":

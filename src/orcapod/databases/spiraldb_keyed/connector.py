@@ -2777,6 +2777,24 @@ def _require_key_ranges(
             ) from refusal
 
 
+def _first_rows_refused(limit: int, delivered: int) -> SpiralDBScanTooLargeError:
+    """Return the error of a read of the first rows that cannot go on (ITL-2331).
+
+    Args:
+        limit: The rows the read asked for.
+        delivered: The rows it handed out before it stopped.
+    """
+    fewer = (
+        f"ask for fewer rows ({delivered:,} were read before the refusal)"
+        if delivered
+        else "even a request of one row is refused, so no limit reads this table"
+    )
+    return SpiralDBScanTooLargeError(
+        f"SpiralDB refused, above its request memory budget, to read the first "
+        f"{limit:,} rows (limit={limit:,}) after {delivered:,} rows; {fewer}"
+    )
+
+
 class _ServiceFailure(Exception):
     """A key-planned piece's SDK call failed; raised from the SDK's error (ITL-2026)."""
 
@@ -3025,7 +3043,9 @@ class SpiralDBTable:
         ``limit_bounds_whole_read``) is never key planned,
         marked table or not, and never marks the table (``_first_rows``, ITL-2331): its
         key scan is what SpiralDB refuses on a large table written in many overlapping
-        writes. It reads the rows by direct requests, smaller after each refusal.
+        writes. It reads the rows by direct requests, smaller after each refusal, and
+        in key-planned pieces stopping at ``limit`` rows only when even a request of
+        one row is refused.
 
         Args:
             where: Equalities, memberships and ranges of columns, all of which must hold
@@ -3050,9 +3070,9 @@ class SpiralDBTable:
 
         Raises:
             SpiralDBScanTooLargeError: If ``where`` names no leading key column and
-                SpiralDB estimates the scan above ``max_scan_bytes``, or if SpiralDB
-                refuses for its budget a request of one row of a read of the first
-                rows.
+                SpiralDB estimates the scan above ``max_scan_bytes``, or if a read of
+                the first rows cannot finish: SpiralDB refuses for its budget a
+                request of one row and the key-planned read of the rest.
             SpiralDBKeyPlannedReadError: If a key-planned read cannot finish: one key
                 is still above SpiralDB's budget, a piece keeps failing, or a key
                 column takes no key range. No partial read ends without it.
@@ -3254,6 +3274,9 @@ class SpiralDBTable:
         range open at its end: rows come in key order within a key range (spiral-sdk's
         ``KeyedTable.scan``), so no row is repeated or left out. Every request reads
         the one snapshot ``table``. At most about ``log2(limit)`` requests are refused.
+        When even a request of one row is refused, the rest is read in key-planned
+        pieces that stop at ``limit`` rows (``_first_rows_in_pieces``), where SpiralDB
+        reads the scan of the key columns.
 
         The table's key-planned mark is neither read nor set: a refused request says
         how many rows a request may ask for, not how the whole table reads.
@@ -3266,9 +3289,10 @@ class SpiralDBTable:
 
         Raises:
             SpiralDBScanTooLargeError: If SpiralDB refuses a request of one row for its
-                budget, or refuses a request after rows were handed out from a table
-                whose key takes no key range. The message gives the limit and the rows
-                a read may ask for.
+                budget and the key-planned read of the rest cannot finish either (or
+                the key takes no key range), or, on a table whose key takes no key
+                range, a read would go on after a row handed out (only after a
+                refusal). The message gives the limit and the rows read.
         """
         key_columns = self.key_columns
         found = reading.found
@@ -3280,8 +3304,13 @@ class SpiralDBTable:
         request = limit
         # The key of the last row handed out, one array per key column, as stored.
         after: list[pa.Array[Any]] | None = None
-        refused = False
+        # The last budget refusal, if any.
+        refusal: BaseException | None = None
         while left > 0:
+            if after is not None and not resumable:
+                # Going on after a row needs a key bound, which this key takes none
+                # of: only after a refusal, since one request asks for every row.
+                raise _first_rows_refused(limit, limit - left) from refusal
             asked = min(request, left)
             got = 0
             try:
@@ -3305,22 +3334,16 @@ class SpiralDBTable:
                 assert cause is not None
                 if not is_request_budget_refusal(cause):
                     raise cause from cause.__cause__
-                delivered = limit - left
-                if asked == 1 or (after is not None and not resumable):
-                    fewer = (
-                        f"ask for fewer rows ({delivered:,} were read before the "
-                        "refusal)"
-                        if delivered
-                        else "a request of one row is refused too, so no limit "
-                        "reads this table"
+                if asked == 1:
+                    if not resumable:
+                        raise _first_rows_refused(limit, limit - left) from cause
+                    # Even one row is refused: the rows left are read in key-planned
+                    # pieces, where planning reads (ITL-2331).
+                    yield from self._first_rows_in_pieces(
+                        table, reading, columns, limit, left, cause
                     )
-                    raise SpiralDBScanTooLargeError(
-                        f"SpiralDB refused, above its request memory budget, to read "
-                        f"the first {limit:,} rows (limit={limit:,}) after {delivered:,} "
-                        f"rows; {fewer}"
-                    ) from cause
-                if not refused:
-                    refused = True
+                    return
+                if refusal is None:
                     logger.info(
                         "SpiralDB refused a request of %d rows of table %s above its "
                         "request memory budget; reading its first %d rows in smaller "
@@ -3329,11 +3352,66 @@ class SpiralDBTable:
                         self._connector._qualified(self._table_name),  # pyright: ignore[reportPrivateUsage]  # owns the handle
                         limit,
                     )
+                refusal = cause
                 request = max(1, asked // 2)
                 continue
             if got < asked:
                 # The table holds no more rows.
                 return
+
+    def _first_rows_in_pieces(
+        self,
+        table: Any,
+        reading: _Reading,
+        columns: Sequence[str] | None,
+        limit: int,
+        left: int,
+        refusal: BaseException,
+    ) -> Iterator[pa.RecordBatch]:
+        """Yield the rest of a read of the first rows in key-planned pieces, after
+        SpiralDB refused a direct request of one row (ITL-2331).
+
+        The pieces read the first ``limit`` rows of the snapshot ``table`` and hand
+        out those after the ``limit - left`` already handed out (``_read_in_pieces``
+        with ``skip``), so the scan of the key columns stops at ``limit`` keys. They
+        neither read nor set the table's key-planned mark.
+
+        Args:
+            table: The SDK's handle of the snapshot read.
+            reading: How the snapshot is read (not projected).
+            columns: The columns to read, as for ``scan_batches``.
+            limit: The rows the read asks for.
+            left: The rows still to hand out.
+            refusal: SpiralDB's refusal of the request of one row.
+
+        Raises:
+            SpiralDBScanTooLargeError: If the key-planned read cannot finish either
+                (its scan of the key columns, or a piece of one key, refused).
+        """
+        delivered = limit - left
+        logger.info(
+            "SpiralDB refused a request of one row of table %s above its request "
+            "memory budget; reading the rest of its first %d rows in key-planned "
+            "pieces",
+            self._connector._qualified(self._table_name),  # pyright: ignore[reportPrivateUsage]  # owns the handle
+            limit,
+        )
+        try:
+            for batch in self._read_in_pieces(
+                table,
+                reading,
+                (),
+                (),
+                columns,
+                limit=left,
+                skip=delivered,
+                refusal=refusal,
+                use_mark=False,
+            ):
+                delivered += batch.num_rows
+                yield batch
+        except SpiralDBKeyPlannedReadError as exc:
+            raise _first_rows_refused(limit, delivered) from exc
 
     def _first_rows_batches(
         self,
@@ -3415,6 +3493,7 @@ class SpiralDBTable:
         after: Sequence[pa.Scalar[Any]] | None = None,
         skip: int = 0,
         refusal: BaseException | None = None,
+        use_mark: bool = True,
     ) -> Iterator[pa.RecordBatch]:
         """Yield the rows of a read in key-planned pieces (ITL-2026), in key order.
 
@@ -3447,6 +3526,9 @@ class SpiralDBTable:
                 the key columns: the first ``skip`` matching rows, in key order, are
                 read again and not handed out.
             refusal: The refusal of the scan this read goes on from.
+            use_mark: Whether the pieces start at the table's marked piece size and
+                a refused piece's size is marked; ``False`` for a read of the first
+                rows, which neither reads nor sets the mark (ITL-2331).
 
         Raises:
             SpiralDBKeyPlannedReadError: If a key column takes no key range, the key
@@ -3492,7 +3574,9 @@ class SpiralDBTable:
             keys.column(column).combine_chunks().cast(found.field(column).type)
             for column in key_columns
         ]
-        size = key_planned_piece_rows(self.table_id) or INITIAL_PIECE_ROWS
+        size = (
+            key_planned_piece_rows(self.table_id) if use_mark else None
+        ) or INITIAL_PIECE_ROWS
         # Pieces split where the leading key value changes and, when the key scan's
         # ranges carry a range membership's windows, where the keys cross from one
         # window into the next: a piece's key range then never reads the keys between
@@ -3568,7 +3652,8 @@ class SpiralDBTable:
                                 "fewer writes over disjoint keys lets SpiralDB read it."
                             ) from cause
                         size = max(1, min(size, (stop - first) // 2))
-                        mark_key_planned(self.table_id, size)
+                        if use_mark:
+                            mark_key_planned(self.table_id, size)
                         logger.info(
                             "SpiralDB refused a piece of %d keys of table %s above its "
                             "request memory budget; reading pieces of %d keys",

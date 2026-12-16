@@ -136,8 +136,9 @@ class SpiralDBScanTooLargeError(SourceTooLargeError):
 
     Also raised by a read of the first rows of a keyed table (``limit`` with no
     ``where``) when SpiralDB refuses for its request memory budget even a request of
-    one row (ITL-2331). That message names the table, the limit and the rows read
-    before the refusal: ask for at most that many.
+    one row, and the key-planned read of the rest cannot finish either (ITL-2331).
+    That message names the table, the limit and the rows read before the refusal:
+    ask for at most that many.
     """
 
 

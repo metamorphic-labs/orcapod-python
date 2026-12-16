@@ -1209,10 +1209,13 @@ print(Condition.of(day=day, started=started, recorded=recorded))
   `head()`) is never key planned: it asks SpiralDB directly for the first `n` rows, in
   batches of at most `n` rows. When SpiralDB refuses a request for its budget, the next
   request asks for half as many rows and goes on after the last row read, at the same
-  table version, so no row is repeated or left out. Only when a request of one row is
-  refused does the read raise `SpiralDBScanTooLargeError`, naming the table, the limit
-  and the rows read before the refusal. Such a read neither uses nor sets the table's
-  key-planned mark. `limit=` with `where=` reads as described above, and so does an
+  table version, so no row is repeated or left out. When even a request of one row is
+  refused, the rest is read in key-planned pieces that stop at `n` rows, where
+  SpiralDB reads the scan of the key columns; when it refuses that too, the read raises
+  `SpiralDBScanTooLargeError`, naming the table, the limit and the rows read before the
+  refusal. On a table where SpiralDB refuses both, no limit reads it: that needs a
+  change on SpiralDB's side. Such a read neither uses nor sets the table's key-planned
+  mark. `limit=` with `where=` reads as described above, and so does an
   unrestricted read that only `max_rows` bounds.
 - **Exact values.** An integer column takes a Python `int`, a float column takes a Python
   `float`, a date column takes a `datetime.date`, and a timestamp column takes a
