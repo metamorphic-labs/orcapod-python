@@ -1206,16 +1206,18 @@ print(Condition.of(day=day, started=started, recorded=recorded))
 - **The first rows of a large table.** On such a table SpiralDB's work for a request
   grows with the rows it asks for, and a large enough table refuses even the scan of
   its key columns. So a read of the first rows (`limit=` with no `where=`, and
-  `head()`) is never key planned: it asks SpiralDB directly for the first `n` rows, in
-  batches of at most `n` rows. When SpiralDB refuses a request for its budget, the next
+  `head()`) does not start with the key-planned read: it asks SpiralDB directly for the
+  first `n` rows, in batches of at most `n` rows. When SpiralDB refuses a request for its budget, the next
   request asks for half as many rows and goes on after the last row read, at the same
   table version, so no row is repeated or left out. When even a request of one row is
-  refused, the rest is read in key-planned pieces that stop at `n` rows, where
-  SpiralDB reads the scan of the key columns; when it refuses that too, the read raises
-  `SpiralDBScanTooLargeError`, naming the table, the limit and the rows read before the
-  refusal. On a table where SpiralDB refuses both, no limit reads it: that needs a
-  change on SpiralDB's side. Such a read neither uses nor sets the table's key-planned
-  mark. `limit=` with `where=` reads as described above, and so does an
+  refused, the rest is read in key-planned pieces that stop at `n` rows, after the last
+  row read, where SpiralDB reads the scan of the first `n` keys; when it refuses that
+  too, the read raises `SpiralDBScanTooLargeError`, naming the table, the limit and the
+  rows read before the refusal (a smaller limit may still read). A key column that takes
+  no key range (a float) cannot go on after a row read: there the read raises at once.
+  Where SpiralDB refuses even a request of one row and a scan of one key, no read gets
+  past it: that needs a change on SpiralDB's side. Such a read neither uses nor sets the
+  table's key-planned mark. `limit=` with `where=` reads as described above, and so does an
   unrestricted read that only `max_rows` bounds.
 - **Exact values.** An integer column takes a Python `int`, a float column takes a Python
   `float`, a date column takes a `datetime.date`, and a timestamp column takes a

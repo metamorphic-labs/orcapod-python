@@ -387,7 +387,18 @@ def measure(project_id: str, dataset: str, name: str, table: Any) -> None:
     ]
     with SpiralDBKeyedConnector(project_id, dataset) as connector:
         schema = connector.lookup_table(name).arrow_schema()
-    rows = pa.Table.from_batches(batches).select(schema.names).cast(schema)
+    reference_rows = pa.Table.from_batches(batches)
+    read_keys = list(
+        zip(
+            reference_rows["version"].to_pylist(),
+            reference_rows["probe"].to_pylist(),
+            reference_rows["unit"].to_pylist(),
+            strict=True,
+        )
+    )
+    if read_keys != reference_keys:
+        _FAILURES.append("6: the key-by-key reference does not hold the expected keys")
+    rows = reference_rows.select(schema.names).cast(schema)
     expected = get_default_context().arrow_hasher.hash_table(rows).to_string()
     say(
         f"  digest equals the hash of the first {tool.FIRST_ROWS} rows read key by "

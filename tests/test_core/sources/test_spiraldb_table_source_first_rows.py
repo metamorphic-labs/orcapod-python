@@ -239,7 +239,7 @@ class TestARefusedRequest:
         message = str(raised.value)
         assert "limit=20" in message
         assert f"{_PROJECT}/default/large" in message
-        assert "no limit reads this table" in message
+        assert "so this read cannot continue" in message
         # The key-planned fallback was tried too: its key scan was refused.
         assert isinstance(raised.value.__cause__, SpiralDBKeyPlannedReadError)
         assert isinstance(raised.value.__cause__.__cause__, fake_spiral_sdk.SpiralError)
@@ -353,12 +353,26 @@ class TestTheKeyPlannedFallback:
         (key_scan,) = _key_scans()
         assert key_scan.limit == 20
 
-    def test_the_pieces_skip_the_rows_already_handed_out(self, project, monkeypatch):
+    def test_the_pieces_start_after_the_rows_already_handed_out(
+        self, project, monkeypatch
+    ):
+        # Review finding: the pieces never read a row handed out before (the first
+        # request hands out one batch of 4 rows, then is refused).
         _refuse_direct_requests(monkeypatch, first_hands_out=True)
 
         rows = _read(20)
 
         assert _keys(rows) == _first_keys(20)
+        (key_scan,) = _key_scans()
+        assert key_scan.limit == 20
+        starts: list[tuple[Any, ...]] = []
+        for record in fake_spiral_sdk.scan_log:
+            if not record.key_ranges:
+                continue
+            (piece,) = record.key_ranges
+            if piece.start is not None and piece.end is not None:
+                starts.append(tuple(literal.value for literal in piece.start.values))
+        assert starts == [("a", 4)]
 
     def test_the_fallback_neither_reads_nor_sets_the_mark(self, project, monkeypatch):
         _refuse_direct_requests(monkeypatch)
