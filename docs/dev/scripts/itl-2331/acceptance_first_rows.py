@@ -301,24 +301,26 @@ def measure(project_id: str, dataset: str, name: str, table: Any) -> None:
         )
 
     forget_key_planned_tables()
-    first, _ = timed(
+    first, first_error = timed(
         f"3. Orcapod limit={LIMIT} as_table()",
         lambda: source(limit=LIMIT).as_table(),
         requests,
         direct=True,
     )
     retried = len(requests.first_rows) > 1
+    failures_before = len(_FAILURES)
     check_rows("3", first)
+    rows_right = len(_FAILURES) == failures_before
     marked = key_planned_piece_rows(table_id) is not None
     say(f"  table marked as key planned after 3: {marked}")
     if marked:
         _FAILURES.append("3: a read of the first rows marked the table")
-    if legacy_refused and retried:
+    if legacy_refused and retried and first_error is None and rows_right:
         say("  budget retry shown: the scan of 1 was refused, and 3 read on retrying")
     else:
         say(
             "  budget retry NOT shown: the scan of 1 was not refused for the budget, "
-            "or 3 read in one request (a larger PROBE_VALUE_BYTES shows it)"
+            "3 failed or read wrong rows, or 3 read in one request (a larger PROBE_VALUE_BYTES shows it)"
         )
 
     mark_key_planned(table_id)
