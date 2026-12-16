@@ -3343,12 +3343,8 @@ class SpiralDBTable:
                 if asked == 1:
                     if not resumable:
                         raise _first_rows_refused(limit, limit - left) from cause
-                    # Even one row is refused: the rows left are read in key-planned
-                    # pieces, where planning reads (ITL-2331).
-                    yield from self._first_rows_in_pieces(
-                        table, reading, columns, limit, left, last_key, cause
-                    )
-                    return
+                    refusal = cause
+                    break
                 if refusal is None:
                     logger.info(
                         "SpiralDB refused a request of %d rows of table %s above its "
@@ -3364,6 +3360,14 @@ class SpiralDBTable:
             if got < asked:
                 # The table holds no more rows.
                 return
+        if left > 0:
+            # Even one row is refused: the rows left are read in key-planned pieces,
+            # where planning reads (ITL-2331). Outside the handling of the refusal, so
+            # that a later failure does not carry it as its context.
+            assert refusal is not None
+            yield from self._first_rows_in_pieces(
+                table, reading, columns, limit, left, last_key, refusal
+            )
 
     def _first_rows_in_pieces(
         self,
@@ -3395,7 +3399,8 @@ class SpiralDBTable:
 
         Raises:
             SpiralDBScanTooLargeError: If the key-planned read cannot finish either
-                (its scan of the key columns, or a piece of one key, refused).
+                (its scan of the key columns, or a piece of one key, refused for the
+                budget). Any other failure of the SDK is raised as it is, at once.
         """
         delivered = limit - left
         logger.info(
@@ -3417,11 +3422,19 @@ class SpiralDBTable:
                 key_limit=limit,
                 refusal=refusal,
                 use_mark=False,
+                retries=0,
             ):
                 delivered += batch.num_rows
                 yield batch
         except SpiralDBKeyPlannedReadError as exc:
-            raise _first_rows_refused(limit, delivered) from exc
+            if is_request_budget_refusal(exc):
+                raise _first_rows_refused(limit, delivered) from exc
+            # Any other failure is raised as it is, with no retry, as on the direct
+            # requests.
+            cause = exc.__cause__
+            if cause is None:
+                raise
+            raise cause from cause.__cause__
 
     def _first_rows_batches(
         self,
@@ -3505,6 +3518,7 @@ class SpiralDBTable:
         refusal: BaseException | None = None,
         use_mark: bool = True,
         key_limit: int | None = None,
+        retries: int = _PIECE_RETRIES,
     ) -> Iterator[pa.RecordBatch]:
         """Yield the rows of a read in key-planned pieces (ITL-2026), in key order.
 
@@ -3521,7 +3535,7 @@ class SpiralDBTable:
         the table's mark. A piece's memberships of key columns hold only the values its
         keys hold (``_narrowed_to_keys``), so a smaller piece asks for fewer key values
         (ITL-2319). Any other failure of a
-        piece is retried ``_PIECE_RETRIES`` times, from its last row handed out.
+        piece is retried ``retries`` times, from its last row handed out.
 
         Args:
             table: The SDK's handle of the snapshot read.
@@ -3544,6 +3558,9 @@ class SpiralDBTable:
                 the limit it would take; given only where every condition is on key
                 columns and the keys up to ``after`` are counted in it (a read of the
                 first rows, ITL-2331).
+            retries: How many times a piece, or the key scan, is read again after a
+                failure other than a budget refusal; 0 for a read of the first rows,
+                which raises such a failure at once (ITL-2331).
 
         Raises:
             SpiralDBKeyPlannedReadError: If a key column takes no key range, the key
@@ -3571,6 +3588,7 @@ class SpiralDBTable:
             key_terms,
             key_tuples,
             ranges=key_ranges,
+            retries=retries,
             limit=(
                 key_limit
                 if key_limit is not None
@@ -3683,7 +3701,7 @@ class SpiralDBTable:
                         )
                         break
                     failures += 1
-                    if failures > _PIECE_RETRIES:
+                    if failures > retries:
                         raise SpiralDBKeyPlannedReadError(
                             f"SpiralDB table {qualified!r}: could not read the piece of "
                             f"keys {_key_text(keys, key_columns, first)} to "
@@ -3701,6 +3719,7 @@ class SpiralDBTable:
         *,
         ranges: Sequence[_ScanRanges] = (),
         limit: int | None,
+        retries: int = _PIECE_RETRIES,
     ) -> tuple[pa.Table, _ScanRanges | None]:
         """Return the key columns of the rows that the conditions on key columns admit,
         in key order: one scan of the key columns alone (ITL-2026); and the range
@@ -3709,7 +3728,7 @@ class SpiralDBTable:
         A scan SpiralDB refuses for its budget, while it plans it or during the read, is
         split by its key ranges: the first half of its ranges, then the second, each
         one request, in key order (ITL-2319). A failure other than a budget refusal is
-        retried ``_PIECE_RETRIES`` times.
+        retried ``retries`` times.
 
         Args:
             table: The SDK's handle of the snapshot read.
@@ -3718,6 +3737,8 @@ class SpiralDBTable:
             tuples: The tuple memberships of key columns only.
             ranges: The range memberships of key columns only, checked exactly.
             limit: Return at most this many keys.
+            retries: How many times a scan is read again after a failure other than
+                a budget refusal.
 
         Raises:
             SpiralDBKeyPlannedReadError: If SpiralDB refuses for its budget a scan of
@@ -3766,7 +3787,7 @@ class SpiralDBTable:
                     groups.extendleft([group[middle:], group[:middle]])
                     break
                 failures += 1
-                if failures > _PIECE_RETRIES:
+                if failures > retries:
                     raise SpiralDBKeyPlannedReadError(
                         f"SpiralDB table {qualified!r}: could not read its key columns "
                         f"after {failures} attempts"

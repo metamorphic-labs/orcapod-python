@@ -409,6 +409,33 @@ class TestTheKeyPlannedFallback:
         assert isinstance(raised.value.__cause__, SpiralDBKeyPlannedReadError)
 
 
+class TestTheFallbacksOtherFailures:
+    @pytest.mark.parametrize("failing", ["key scan", "piece"])
+    def test_another_failure_is_raised_as_it_is_without_retry(
+        self, project, monkeypatch, failing
+    ):
+        # Review finding: a service failure in the fallback is neither retried nor
+        # reported as a budget refusal.
+        _refuse_direct_requests(monkeypatch)
+        scan = fake_spiral_sdk.FakeKeyedTable.scan
+        calls: list[int] = []
+
+        def failing_scan(self: Any, columns: Any = None, **kwargs: Any) -> Any:
+            key_only = columns is not None and set(columns) <= set(self.key_columns)
+            ranges = kwargs.get("key_ranges")
+            piece = bool(ranges) and ranges[0].end is not None
+            if (failing == "key scan" and key_only) or (failing == "piece" and piece):
+                calls.append(1)
+                raise fake_spiral_sdk.SpiralError("remote service returned status 503")
+            return scan(self, columns, **kwargs)
+
+        monkeypatch.setattr(fake_spiral_sdk.FakeKeyedTable, "scan", failing_scan)
+
+        with pytest.raises(fake_spiral_sdk.SpiralError, match="status 503"):
+            _read(20)
+        assert calls == [1]
+
+
 class TestTheKeyPlannedMark:
     def test_a_refused_read_of_the_first_rows_does_not_mark_the_table(
         self, project, budget
