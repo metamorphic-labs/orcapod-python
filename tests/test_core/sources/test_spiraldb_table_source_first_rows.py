@@ -1,0 +1,392 @@
+"""A read of the first rows of a large keyed SpiralDB table (ITL-2331).
+
+On a large keyed table written in many overlapping writes, SpiralDB's work for a scan
+grows with the rows the scan asks for: a direct scan of a few rows reads, a scan of
+many rows is refused for the request memory budget, and so is a scan of the key
+columns alone. The fake models it with ``limited_row_budget``. A read with ``limit``
+and no ``where`` therefore never takes the key-planned path, whose key scan is refused:
+it reads by direct requests, half as many rows after each refusal, each going on after
+the last row handed out. Synthetic data only.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import logging
+import math
+from pathlib import Path
+from types import ModuleType
+from typing import Any, cast
+
+import pyarrow as pa
+import pytest
+
+from orcapod.databases import SpiralDBKeyedConnector
+from orcapod.databases.spiraldb_keyed import connector as connector_module
+from orcapod.databases.spiraldb_keyed.key_planned import (
+    forget_key_planned_tables,
+    key_planned_piece_rows,
+    mark_key_planned,
+)
+from orcapod.errors import SpiralDBKeyPlannedReadError, SpiralDBScanTooLargeError
+from orcapod.sources import SpiralDBTableSource
+from tests.test_databases import fake_spiral_sdk
+
+_PROJECT = "first-rows-sample"
+_SCRIPT = Path(__file__).parents[3] / "scripts" / "migrate_spiral_schemas.py"
+_GROUPS = ("a", "b", "c")
+_ITEMS = 20
+_KEYS = len(_GROUPS) * _ITEMS
+_WRITES = 3
+
+
+def _rows(generation: int) -> pa.Table:
+    """Return every key's row as the write ``generation`` gives it."""
+    groups = [g for g in _GROUPS for _ in range(_ITEMS)]
+    items = [i for _ in _GROUPS for i in range(_ITEMS)]
+    return pa.table(
+        {
+            "group": groups,
+            "item": pa.array(items, pa.int64()),
+            "gen": pa.array([generation] * _KEYS, pa.int64()),
+            "payload": pa.array(
+                [f"{g}-{i}-{generation}" for g, i in zip(groups, items)], pa.string()
+            ),
+        }
+    )
+
+
+@pytest.fixture()
+def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Provide a fake project with ``large``, written three times over the same keys,
+    and no budget yet."""
+    monkeypatch.setattr(fake_spiral_sdk, "scan_batch_rows", 4)
+    monkeypatch.setattr(connector_module, "_PIECE_RETRY_DELAY_S", 0.0)
+    forget_key_planned_tables()
+    with fake_spiral_sdk.install(tmp_path / "spiral"):
+        project = fake_spiral_sdk.ExternalProject(_PROJECT)
+        table = project.create_table(
+            "default.large",
+            key_schema=pa.schema([("group", pa.string()), ("item", pa.int64())]),
+        )
+        for generation in range(_WRITES):
+            table.write(_rows(generation))
+        fake_spiral_sdk.scan_log.clear()
+        fake_spiral_sdk.count_log.clear()
+        fake_spiral_sdk.planning_refusals.clear()
+        yield table
+        fake_spiral_sdk.scan_log.clear()
+        fake_spiral_sdk.count_log.clear()
+        fake_spiral_sdk.planning_refusals.clear()
+    forget_key_planned_tables()
+
+
+@pytest.fixture()
+def budget(monkeypatch: pytest.MonkeyPatch):
+    """Turn on the fake's budget on the rows a scan asks for: at most 8."""
+    monkeypatch.setattr(fake_spiral_sdk, "limited_row_budget", 8)
+
+
+def _source(**kwargs: Any) -> SpiralDBTableSource:
+    """A source over ``large`` with every tag column tag-only."""
+    kwargs.setdefault("tag_only_columns", True)
+    kwargs.setdefault("max_rows", None)
+    return SpiralDBTableSource(_PROJECT, "large", **kwargs)
+
+
+def _keys(table: pa.Table) -> list[tuple[str, int]]:
+    """The keys of ``table``'s rows, in row order."""
+    return list(
+        zip(
+            cast("list[str]", table["group"].to_pylist()),
+            cast("list[int]", table["item"].to_pylist()),
+            strict=True,
+        )
+    )
+
+
+def _first_keys(n: int) -> list[tuple[str, int]]:
+    """The first ``n`` keys of ``large``, in key order."""
+    return [(g, i) for g in _GROUPS for i in range(_ITEMS)][:n]
+
+
+def _read(limit: int, **kwargs: Any) -> pa.Table:
+    """Read through the connector, with ``limit``."""
+    with SpiralDBKeyedConnector(_PROJECT, "default") as connector:
+        handle = connector.lookup_table("large")
+        batches = list(handle.scan_batches(limit=limit, **kwargs))
+        return pa.Table.from_batches(batches, schema=handle.arrow_schema())
+
+
+def _key_scans() -> list[fake_spiral_sdk.ScanRecord]:
+    """The scans of the key columns alone (the fake logs them in ``count_log``)."""
+    return [
+        r
+        for r in fake_spiral_sdk.count_log
+        if tuple(r.columns or ()) == ("group", "item")
+    ]
+
+
+class TestTheCause:
+    def test_a_key_only_scan_of_the_table_is_refused(self, project, budget):
+        client = fake_spiral_sdk.FakeClient()
+        table = client.keyed_table(_PROJECT, "default", "large")
+
+        with pytest.raises(fake_spiral_sdk.SpiralError, match="BudgetExceeded"):
+            table.scan(["group", "item"])
+
+    def test_the_key_planned_route_is_refused_for_twenty_rows(self, project, budget):
+        # The route a limit read took before ITL-2331: one scan of 20 rows, refused,
+        # then the key-planned read, whose scan of the key columns is refused too.
+        with pytest.raises(
+            SpiralDBKeyPlannedReadError, match="even the scan of its key columns"
+        ):
+            _read(20, limit_bounds_whole_read=True)
+
+
+class TestTheFirstRows:
+    @pytest.mark.parametrize(
+        ("limit", "requests"),
+        [(3, [3]), (4, [4]), (7, [7]), (8, [8])],
+    )
+    def test_a_limit_within_the_budget_is_one_scan(
+        self, project, budget, limit, requests
+    ):
+        rows = _read(limit)
+
+        assert _keys(rows) == _first_keys(limit)
+        assert [r.limit for r in fake_spiral_sdk.scan_log] == requests
+        # Batches of at most ``limit`` rows (and never above 8,192).
+        assert [r.batch_rows for r in fake_spiral_sdk.scan_log] == [min(limit, 8_192)]
+        assert _key_scans() == []
+
+    def test_a_limit_smaller_than_one_batch(self, project, budget):
+        rows = _read(2)
+
+        assert _keys(rows) == _first_keys(2)
+        assert fake_spiral_sdk.scan_log[0].batches_read == 1
+
+    def test_a_limit_spanning_several_batches(self, project, budget):
+        rows = _read(7)
+
+        assert _keys(rows) == _first_keys(7)
+        assert fake_spiral_sdk.scan_log[0].batches_read == 2
+
+    def test_a_limit_past_the_table_reads_every_row(self, project):
+        rows = _read(_KEYS + 10)
+
+        assert _keys(rows) == _first_keys(_KEYS)
+        assert len(fake_spiral_sdk.scan_log) == 1
+
+    def test_a_limit_of_zero_reads_nothing(self, project, budget):
+        rows = _read(0)
+
+        assert rows.num_rows == 0
+        assert fake_spiral_sdk.scan_log == []
+
+    def test_the_rows_are_the_latest_write(self, project, budget):
+        rows = _read(20)
+
+        assert rows["gen"].to_pylist() == [_WRITES - 1] * 20
+
+
+class TestARefusedRequest:
+    def test_twenty_rows_read_after_a_refusal_at_planning(self, project, budget):
+        rows = _read(20)
+
+        assert _keys(rows) == _first_keys(20)
+        # 20 is refused, then requests of 10 are, then 5s read on from the last key.
+        assert fake_spiral_sdk.planning_refusals == [1, 1]
+        assert [r.limit for r in fake_spiral_sdk.scan_log] == [5, 5, 5, 5]
+        assert fake_spiral_sdk.scan_log[0].key_ranges is None
+        assert all(r.key_ranges for r in fake_spiral_sdk.scan_log[1:])
+        assert _key_scans() == []
+
+    def test_a_refusal_during_the_read_repeats_and_loses_no_row(
+        self, project, budget, monkeypatch
+    ):
+        monkeypatch.setattr(fake_spiral_sdk, "limited_refusal", "read")
+
+        rows = _read(20)
+
+        assert _keys(rows) == _first_keys(20)
+        assert rows["gen"].to_pylist() == [_WRITES - 1] * 20
+        refused = [r for r in fake_spiral_sdk.scan_log if r.refused]
+        assert refused and all(r.rows_read > 0 for r in refused)
+
+    @pytest.mark.parametrize("limit", [9, 20, 33, _KEYS])
+    def test_halving_is_bounded(self, project, budget, limit):
+        _read(limit)
+
+        assert len(fake_spiral_sdk.planning_refusals) <= math.ceil(math.log2(limit))
+
+    def test_one_info_log_per_read(self, project, budget, caplog):
+        with caplog.at_level(logging.INFO, logger=connector_module.logger.name):
+            _read(_KEYS)
+
+        logged = [r for r in caplog.records if "smaller requests" in r.getMessage()]
+        assert len(logged) == 1
+        assert logged[0].levelno == logging.INFO
+
+    def test_a_refused_request_of_one_row_raises_naming_the_limit(
+        self, project, monkeypatch
+    ):
+        monkeypatch.setattr(fake_spiral_sdk, "limited_row_budget", 0)
+
+        with pytest.raises(SpiralDBScanTooLargeError) as raised:
+            _read(20)
+
+        message = str(raised.value)
+        assert "limit=20" in message
+        assert f"{_PROJECT}/default/large" in message
+        assert "no limit reads this table" in message
+        assert isinstance(raised.value.__cause__, fake_spiral_sdk.SpiralError)
+
+    def test_a_refusal_after_rows_says_how_many_read(self, project, monkeypatch):
+        # Requests that go on after a row are refused: 20, 10 and 5 rows are
+        # refused, 2 read, and every request after them is refused.
+        scan = fake_spiral_sdk.FakeKeyedTable.scan
+
+        def refuse_ranged(self: Any, *args: Any, **kwargs: Any) -> Any:
+            if kwargs.get("key_ranges"):
+                raise fake_spiral_sdk.SpiralError(fake_spiral_sdk._PLANNING_REFUSAL)  # pyright: ignore[reportPrivateUsage]
+            return scan(self, *args, **kwargs)
+
+        monkeypatch.setattr(fake_spiral_sdk.FakeKeyedTable, "scan", refuse_ranged)
+        monkeypatch.setattr(fake_spiral_sdk, "limited_row_budget", 4)
+
+        with pytest.raises(
+            SpiralDBScanTooLargeError, match=r"ask for fewer rows \(2 were read"
+        ):
+            _read(20)
+
+    def test_another_failure_is_raised_and_not_retried(self, project, monkeypatch):
+        calls: list[int] = []
+
+        def failing(self: Any, *args: Any, **kwargs: Any) -> Any:
+            calls.append(1)
+            raise fake_spiral_sdk.SpiralError("remote service returned status 503")
+
+        monkeypatch.setattr(fake_spiral_sdk.FakeKeyedTable, "scan", failing)
+
+        with pytest.raises(fake_spiral_sdk.SpiralError, match="status 503"):
+            _read(20)
+        assert calls == [1]
+
+    def test_every_request_reads_the_first_snapshot(self, project, budget):
+        with SpiralDBKeyedConnector(_PROJECT, "default") as connector:
+            batches = connector.lookup_table("large").scan_batches(limit=20)
+            first = next(batches)
+            # A write between two requests: a new value for every key.
+            project.write(_rows(99))
+            rows = pa.Table.from_batches([first, *batches])
+
+        assert _keys(rows) == _first_keys(20)
+        assert rows["gen"].to_pylist() == [_WRITES - 1] * 20
+        assert len({r.version for r in fake_spiral_sdk.scan_log}) == 1
+
+
+class TestTheKeyPlannedMark:
+    def test_a_refused_read_of_the_first_rows_does_not_mark_the_table(
+        self, project, budget
+    ):
+        _read(20)
+
+        assert key_planned_piece_rows(project.table_id) is None
+
+    def test_a_marked_table_reads_its_first_rows_directly(self, project, budget):
+        mark_key_planned(project.table_id)
+
+        rows = _read(20)
+
+        assert _keys(rows) == _first_keys(20)
+        assert _key_scans() == []
+
+
+class TestTheSource:
+    def test_as_table_with_a_limit(self, project, budget):
+        table = _source(limit=20).as_table()
+
+        assert _keys(table) == _first_keys(20)
+
+    def test_head_shows_its_rows_when_the_count_is_refused(self, project, budget):
+        head = _source().head(20)
+
+        assert _keys(head.as_table()) == _first_keys(20)
+        assert head.description == "first 20 rows; row count not available"
+        assert head.total_rows is None
+        assert key_planned_piece_rows(project.table_id) is None
+
+    def test_head_sorted_by_tags_when_the_count_is_refused(self, project, budget):
+        head = _source().head(5, columns={"sort_by_tags": True})
+
+        assert (
+            head.description == "5 rows read, sorted by tags; row count not available"
+        )
+
+    def test_head_of_a_preview_without_rows_when_the_count_is_refused(
+        self, project, budget, monkeypatch
+    ):
+        monkeypatch.setattr(SpiralDBTableSource, "_preview_reads_rows", False)
+
+        head = _source().head(5)
+
+        assert head.description == "rows not read; row count not available"
+
+    def test_head_counts_as_before_without_a_refusal(self, project):
+        head = _source().head(5)
+
+        assert head.description == f"first 5 rows of about {_KEYS}"
+        assert head.total_rows == _KEYS
+
+    def test_another_failure_of_the_count_is_raised(self, project, monkeypatch):
+        def failing(self: Any, *args: Any, **kwargs: Any) -> Any:
+            raise fake_spiral_sdk.SpiralError("remote service returned status 503")
+
+        monkeypatch.setattr(connector_module.SpiralDBTable, "count_rows", failing)
+
+        with pytest.raises(fake_spiral_sdk.SpiralError, match="status 503"):
+            _source().head(5)
+
+    def test_the_limit_is_in_no_identity(self, project, budget):
+        limited = _source(limit=20)
+        whole = _source()
+
+        assert limited.source_id == whole.source_id
+        assert limited.content_hash() == whole.content_hash()
+        assert limited.pipeline_hash() == whole.pipeline_hash()
+        limited_rows = limited.as_table(all_info=True)
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(fake_spiral_sdk, "limited_row_budget", None)
+            whole_rows = whole.as_table(all_info=True)
+        assert limited_rows.equals(whole_rows.slice(0, 20))
+
+    def test_a_restricted_limited_read_keeps_its_route(self, project, monkeypatch):
+        # ``limit`` with ``where`` is unchanged: one scan, key planned after a refusal.
+        monkeypatch.setattr(fake_spiral_sdk, "fragment_row_budget", 6)
+
+        table = _source(limit=5).where(group="b").as_table()
+
+        assert _keys(table) == [("b", i) for i in range(5)]
+        assert fake_spiral_sdk.scan_log[0].kwargs["where"] is not None
+
+
+@pytest.fixture()
+def tool() -> ModuleType:
+    """The migration script as a module."""
+    spec = importlib.util.spec_from_file_location("migrate_spiral_schemas", _SCRIPT)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_the_migration_scripts_first_rows_read(project, monkeypatch, tool):
+    with SpiralDBKeyedConnector(_PROJECT, "default") as connector:
+        expected = tool.first_rows_digest(connector, "large")
+    monkeypatch.setattr(fake_spiral_sdk, "limited_row_budget", 8)
+    with SpiralDBKeyedConnector(_PROJECT, "default") as connector:
+        found = tool.first_rows_digest(connector, "large")
+
+    assert found == expected
+    assert fake_spiral_sdk.planning_refusals

@@ -107,6 +107,7 @@ from orcapod.databases.spiraldb_keyed.connector import (
     SpiralDBKeyedConnector,
     SpiralDBTable,
     SpiralDBTableNotFoundError,
+    is_request_budget_refusal,
     note_source_create_recovery,
     require_same_process,
 )
@@ -153,7 +154,8 @@ class _Head(NamedTuple):
         total_rows: The rows the source reads or, as an estimate, the table's row count;
             ``None`` when it was not counted or is above the count bound.
         total_is_estimate: Whether the preview reports an approximate or unknown total.
-        counted_to: With no ``total_rows``, the lower bound for the count.
+        counted_to: With no ``total_rows``, the lower bound for the count; 0 when
+            SpiralDB refused the count for its request memory budget (ITL-2331).
     """
 
     rows: "pa.Table"
@@ -1591,6 +1593,8 @@ class SpiralDBTableSource(RootSource):
             asof=asof,
             columns=read_columns,
             max_scan_bytes=max_scan_bytes,
+            # One row past the cap is a read of the whole table, not of its first rows.
+            limit_bounds_whole_read=scan_limit != limit,
         )
         if self._coalesce_batches:
             scanned_batches = _coalesced(scanned_batches, self._batch_rows)
@@ -1972,12 +1976,24 @@ class SpiralDBTableSource(RootSource):
             shown: The rows the preview shows.
             table: The handle captured for the preview.
             asof: The version captured with the handle.
+
+        Returns:
+            The bound and the total (``None`` above the bound), or ``(0, None)`` when
+            SpiralDB refuses the count for its request memory budget.
         """
         if shown > DEFAULT_MAX_ROWS:
             return shown, None
         allowed = min(self._max_rows or DEFAULT_MAX_ROWS, DEFAULT_MAX_ROWS)
         bound = max(allowed, shown)
-        total = table.count_rows(asof=asof, at_most=bound + 1)
+        try:
+            total = table.count_rows(asof=asof, at_most=bound + 1)
+        except Exception as exc:
+            # A large table written in many overlapping writes: SpiralDB refuses the
+            # scan of its keys for its budget. The preview shows its rows with no
+            # count (ITL-2331); any other failure is raised.
+            if not is_request_budget_refusal(exc):
+                raise
+            return 0, None
         return bound, (None if total > bound else total)
 
     def _head_note(self, head: "_Head", sorted_by_tags: bool = False) -> str:
@@ -1996,6 +2012,16 @@ class SpiralDBTableSource(RootSource):
                 else f"first {shown:,} matching rows"
             )
             return f"{read} (where {self._condition.text()}); total not counted"
+        if head.total_rows is None and not head.counted_to:
+            # SpiralDB refused the count (``_bounded_count``).
+            if not head.rows_read:
+                return "rows not read; row count not available"
+            read = (
+                f"{shown:,} rows read, sorted by tags"
+                if sorted_by_tags
+                else f"first {shown:,} rows"
+            )
+            return f"{read}; row count not available"
         total = (
             (
                 f"at least {head.counted_to:,}"

@@ -133,6 +133,11 @@ class SpiralDBScanTooLargeError(SourceTooLargeError):
     the bound (ITL-2259). The message names the leading key column, the estimate, the
     bound, and the remedies: an equality, a one-value membership or a range on that
     column, or ``max_scan_bytes=None`` for an intended full scan.
+
+    Also raised by a read of the first rows of a keyed table (``limit`` with no
+    ``where``) when SpiralDB refuses for its request memory budget even a request of
+    one row (ITL-2331). That message names the table, the limit and the rows read
+    before the refusal: ask for at most that many.
     """
 
 
