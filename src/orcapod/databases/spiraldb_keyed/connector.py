@@ -4178,6 +4178,158 @@ class SpiralDBKeyedConnector:
         with self._service_call("roll back creation of", table_name):
             _http_drop_keyed_table(url, self._client._native.access_token())
 
+    def record_table_schema(self, table_name: str) -> list[str]:
+        """Record a table's current columns after an intended change (ITL-2325).
+
+        A table whose columns differ from its row in the dataset's schema table is
+        refused when it is opened. When columns were added to it on purpose outside
+        Orcapod (written with the SpiralDB SDK directly), this records them: the table's
+        row gets its current columns, and the completion marker is written again over
+        every row, after the new row (in the same append). Every other row is left as
+        it is. Opening a table never records its schema: only this does.
+
+        Only added columns are accepted. Every recorded column keeps its name, type,
+        recorded nullability and Vortex encoding metadata, in the same relative order;
+        an added column is recorded as SpiralDB reports it (nullable, at the top level
+        and in every struct field). The row's ``nullability`` and the marker's plan
+        digest are kept, and ``captured_version`` becomes the table's current version.
+
+        Every version is read with the one recorded schema, so a version written before
+        the change (``asof``) is refused after it, as before.
+
+        Keep one writer of the dataset's schema table at a time (this call,
+        ``SpiralDBTableSource.create``, the migration script): writers in one process
+        are serialized, writers in several processes are not. After its write, the
+        call reads the schema table again and raises when it is no longer complete or
+        does not hold the row just written, as when another writer wrote it at the same
+        time; every read of the dataset is then refused, and no supported step repairs
+        it yet (ITL-2326).
+
+        Args:
+            table_name: Plain table name (no dataset prefix).
+
+        Returns:
+            The added columns, in the table's order; empty, and nothing written, when
+            the table has exactly its recorded columns.
+
+        Raises:
+            SpiralDBTableNotFoundError: If there is no such table.
+            TableSchemaError: If the dataset's schema table is missing, cannot be read
+                or is not complete; if the table has no row in it; if the row is of
+                another table name (the table was renamed) or of other key columns; or
+                if a recorded column was removed, retyped, re-encoded or reordered;
+                or if, after the write, the schema table is not complete or holds
+                another row for the table (another writer at the same time).
+            ValueError: If the name is the reserved schema table, or this connector is
+                writable.
+            RuntimeError: If this connector is closed.
+        """
+        self._require_open()
+        self._refuse_if_writable()
+        self._require_lookup_name(table_name)
+        project, dataset = self._project_id, self._dataset
+        qualified = self._qualified(table_name)
+        with self._source_write_lock():
+            table = _open_keyed_table(
+                self._client, project, dataset, table_name, self._health
+            )
+            if table is None:
+                raise SpiralDBTableNotFoundError(
+                    f"Table not found: {project}.{dataset}.{table_name}"
+                )
+            table_id = str(table.resource_id)
+            with self._service_call("read the schema of", table_name):
+                found: pa.Schema = table.schema()
+            registry = _open_keyed_table(
+                self._client, project, dataset, SCHEMA_TABLE, self._health
+            )
+            unrecorded = (
+                f"it has no row in {SCHEMA_TABLE}, so it is read as SpiralDB reports it "
+                "(UnrecordedTableSchemaWarning). A table gets its row when "
+                "SpiralDBTableSource.create makes it, or when "
+                "scripts/migrate_spiral_schemas.py migrates its dataset; this records "
+                "a change to a table that has one"
+            )
+            with _about_table(qualified):
+                if registry is None:
+                    raise TableSchemaError(unrecorded)
+                with self._service_call("read", SCHEMA_TABLE):
+                    records, marker = schema_table.read_complete_snapshot(
+                        registry, project, dataset
+                    )
+                row = records.get(table_id)
+                if row is None:
+                    raise TableSchemaError(unrecorded)
+                if row.table_name != table_name:
+                    raise TableSchemaError(
+                        f"its row in {SCHEMA_TABLE} is of table {row.table_name!r}, "
+                        "which has this id: the table was renamed since it was "
+                        "recorded, and a rename is not recorded"
+                    )
+                if row.key_columns != tuple(table.key_columns):
+                    raise TableSchemaError(
+                        f"its row in {SCHEMA_TABLE} has key columns "
+                        f"{list(row.key_columns)}, but the table has "
+                        f"{list(table.key_columns)}: a key change is not recorded"
+                    )
+                schema, added = schema_table.schema_with_added_columns(
+                    row.schema, found
+                )
+            if not added:
+                return []
+            record = schema_table.SchemaRow(
+                table_id,
+                table_name,
+                row.key_columns,
+                schema.serialize().to_pybytes(),
+                row.nullability,
+                int(table.version_id),
+            )
+            records[table_id] = record
+            scope = schema_table.Scope(project, dataset, str(marker["plan_digest"]))
+            values = [
+                record.stored(),
+                schema_table.marker_values(scope, records.values()),
+            ]
+            with self._service_call("record the schema of", table_name):
+                _ = registry.append(
+                    pa.Table.from_pylist(values, schema=schema_table.ROW_SCHEMA)
+                )
+            with _about_table(qualified):
+                self._require_recorded(record)
+        return added
+
+    def _require_recorded(self, record: schema_table.SchemaRow) -> None:
+        """Read the schema table again and require it complete, with ``record`` in it.
+
+        Raises:
+            TableSchemaError: If it is not complete or holds another row for the table:
+                another writer wrote it at the same time.
+        """
+        project, dataset = self._project_id, self._dataset
+        registry = _open_keyed_table(
+            self._client, project, dataset, SCHEMA_TABLE, self._health
+        )
+        concurrent = (
+            f"after this write, {SCHEMA_TABLE} %s: another writer wrote it at the "
+            "same time. Every read of the dataset is refused until its rows and "
+            "completion marker fit again; no supported step repairs this yet "
+            "(ITL-2326). Keep one writer of a dataset's schema table at a time"
+        )
+        if registry is None:
+            raise TableSchemaError(concurrent % "is gone")
+        try:
+            with self._service_call("read", SCHEMA_TABLE):
+                records, _ = schema_table.read_complete_snapshot(
+                    registry, project, dataset
+                )
+        except TableSchemaError as exc:
+            raise TableSchemaError(
+                concurrent % f"is not complete ({exc.reason})"
+            ) from exc
+        if records.get(record.table_id) != record:
+            raise TableSchemaError(concurrent % "holds another row for this table")
+
     def get_table_names(self) -> list[str]:
         """Return all table names in this connector's dataset, sorted alphabetically.
 
