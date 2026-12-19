@@ -1602,7 +1602,7 @@ _CHILD = '''
     columns = node.as_table().column_names
     assert tuple(column for column in columns if column in OUTPUT_KEYS) == OUTPUT_KEYS, columns
     assert rows_of(node) == EXPECTED, rows_of(node)
-    assert rows_of(node.as_source()) == EXPECTED, rows_of(node.as_source())
+    assert rows_of(node.stored_source()) == EXPECTED, rows_of(node.stored_source())
     print("read", len(EXPECTED), flush=True)
 '''
 

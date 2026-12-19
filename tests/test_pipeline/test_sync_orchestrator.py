@@ -84,7 +84,7 @@ def test_repeated_join_uses_the_distinct_join_table(
     repeat, distinct = (job.nodes[label] for label in ("repeat", "distinct"))
     assert repeat.node_identity_path == distinct.node_identity_path
     for node in (repeat, distinct):
-        assert sorted(node.as_source().as_table().column("result").to_pylist()) == [
+        assert sorted(node.stored_source().as_table().column("result").to_pylist()) == [
             2,
             4,
         ]

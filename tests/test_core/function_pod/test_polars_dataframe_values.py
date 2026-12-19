@@ -472,7 +472,7 @@ class TestPipelineStores:
         assert data_schema["df"] is pl.DataFrame
         # A loaded job's nodes are empty until it runs (ITL-1095); its stored results
         # are read through the stored view.
-        stored_view = node.as_source()
+        stored_view = node.stored_source()
         got = {tag["k"]: data["df"] for tag, data in stored_view.iter_data()}
         _assert_exact(got["a"], _frame(1))
         _assert_exact(got["b"], _frame(3))
@@ -486,7 +486,7 @@ class TestPipelineStores:
         _assert_exact(stored["a"], _frame(1))
         heights = {
             tag["k"]: data["height"]
-            for tag, data in loaded.nodes["height"].as_source().iter_data()
+            for tag, data in loaded.nodes["height"].stored_source().iter_data()
         }
         assert heights == {"a": 1, "b": 3}
 

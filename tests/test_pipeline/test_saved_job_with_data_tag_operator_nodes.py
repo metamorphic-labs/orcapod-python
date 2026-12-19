@@ -154,7 +154,7 @@ def test_a_loaded_operator_node_gives_its_stored_rows_as_a_source(
     node = loaded.nodes["joined"]
     records = node.get_all_records()
     assert records is not None and stored_data_tags(records.schema) == ("unit",)
-    source = node.as_source()
+    source = node.stored_source()
     assert source.keys() == job.nodes["joined"].keys()
     assert _rows(source.as_table()) == _rows(job.nodes["joined"].as_table())
 
@@ -175,7 +175,7 @@ def test_the_operator_table_is_checked_against_the_saved_job(tmp_path: Path) -> 
     with pytest.raises(InputValidationError, match=r"saved job declares \['unit'\]"):
         loaded.run(load_only=True)
     with pytest.raises(InputValidationError, match=r"saved job declares \['unit'\]"):
-        _ = loaded.nodes["joined"].as_source().as_table()
+        _ = loaded.nodes["joined"].stored_source().as_table()
 
 
 # ---------------------------------------------------------------------------
@@ -191,7 +191,7 @@ def test_a_job_over_a_derived_source_saves_and_loads_its_binding(
     with upstream:
         double.pod(_csv(tmp_path, "spikes", "amp"), label="double")
     upstream.run(orchestrator=orchestrator())
-    derived = upstream.nodes["double"].as_source()
+    derived = upstream.nodes["double"].stored_source()
     assert derived.keys() == (("unit", "time"), ("unit", "y"))
 
     job = PipelineJob(name="down", database=InMemoryArrowDatabase())

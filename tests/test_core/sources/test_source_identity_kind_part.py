@@ -171,7 +171,7 @@ class TestInAJob:
         )
         # The slot is named by the source's name, not its full id.
         assert set(first.sources) == set(second.sources) == {"subjects"}
-        stored = second.nodes["ratio"].as_source().as_table()
+        stored = second.nodes["ratio"].stored_source().as_table()
         assert stored.num_rows == len(ROWS)
 
     def test_another_kind_part_is_another_node_content_hash(

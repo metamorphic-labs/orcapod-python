@@ -9,7 +9,7 @@ flushed and read back with ``get_all_records``. The hash of the schema of ``x`` 
 back is compared with the hash of the schema written. ``REFUSED`` means the database
 refuses the type when it is written (``require_storable``), which is not a silent
 change; ``READ FAILED`` means the write succeeded and the read raised. Every ``DIFFERS`` is a place where something stored and read again (a node's
-stored view, ``as_source``, a cached source, a loaded job) would get another identity
+stored view, ``stored_source``, a cached source, a loaded job) would get another identity
 than the same rows in memory.
 """
 

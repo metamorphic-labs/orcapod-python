@@ -524,5 +524,5 @@ def test_a_job_stores_and_reads_back_every_value(
     job.run(orchestrator=orchestrator())
     node: StreamProtocol = job.nodes["merged"]
     assert _exact_lists(list(node.iter_data())) == expected
-    stored = job.nodes["merged"].as_source()
+    stored = job.nodes["merged"].stored_source()
     assert _exact_lists(list(stored.iter_data())) == expected

@@ -108,8 +108,8 @@ def main() -> None:
         before = len(calls)
         job.run()
         previous = row(kind, job, before, previous)
-        stored_view = job.nodes["ratio"].as_source().as_table()
-        print(f"      node.as_source() rows: {stored_view.num_rows}")
+        stored_view = job.nodes["ratio"].stored_source().as_table()
+        print(f"      node.stored_source() rows: {stored_view.num_rows}")
     print("   stored:")
     show_store(db)
 

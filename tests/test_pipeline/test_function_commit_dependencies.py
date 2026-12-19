@@ -178,7 +178,7 @@ def test_result_failure_withdraws_records_and_rerun_recovers(
         assert not read_tables(result_root, RESULT)
         CALLS.clear()
     run(job, asynchronous, every)
-    assert Counter(node.as_source().as_table()["y"].to_pylist()) == Counter(
+    assert Counter(node.stored_source().as_table()["y"].to_pylist()) == Counter(
         [0, 2, 4, 6]
     )
     assert Counter(node.as_table()["y"].to_pylist()) == Counter([0, 2, 4, 6])
@@ -205,7 +205,7 @@ def test_failed_side_effect_result_leaves_no_completion_record(
     db.flush()
     assert not read_tables(root, PIPELINE)
     assert not read_tables(root, RESULT)
-    assert node_of(job, "out").as_source().as_table().num_rows == 0
+    assert node_of(job, "out").stored_source().as_table().num_rows == 0
 
 
 @pytest.mark.parametrize(
@@ -276,7 +276,7 @@ def test_async_flush_exposes_only_records_with_durable_results(
     assert not dangling
     assert publication_counts == ([8] if shared_table and not separate else [4, 8])
     for node in (left, right):
-        assert node.as_table().num_rows == node.as_source().as_table().num_rows == 4
+        assert node.as_table().num_rows == node.stored_source().as_table().num_rows == 4
     if shared_table and not separate:
         (log,) = pipeline_root.rglob(f"{PIPELINE}/_delta_log")
         assert [
@@ -333,7 +333,7 @@ def test_pending_records_remain_readable(
                 assert base_entry in reader_node.get_cached_results([base_entry])
             elif reader == "source":
                 assert Counter(
-                    reader_node.as_source().as_table()["y"].to_pylist()
+                    reader_node.stored_source().as_table()["y"].to_pylist()
                 ) == Counter([0, 2, 4, 6])
             elif reader == "joined":
                 joined = reader_node.get_all_records()

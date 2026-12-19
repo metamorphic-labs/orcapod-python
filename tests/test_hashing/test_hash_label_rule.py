@@ -678,7 +678,7 @@ class TestNamesHoldBareDigests:
         labelled_writer = node.node_hash().to_string()
         assert labelled_writer.startswith(f"{NODE_HASH_LABEL}:")
 
-        from_node = node.as_source()
+        from_node = node.stored_source()
         assert from_node.source_id == (
             f"derived_v1:label_rule_job:{labelled}:{labelled_writer}"
         )

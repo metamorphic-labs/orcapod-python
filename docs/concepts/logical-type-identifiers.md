@@ -164,7 +164,7 @@ a list; conceptually they are an ordinary list or set of `T`. By design:
 **A set of a primitive is a native container too** (ITL-611). `set[T]` where `T` has no
 logical type (`set[int]`, `set[str]`, `set[bytes]`, `set[datetime]`) is stored under the
 wrapper `set[<element Arrow type>]`, so a set reads back as a set everywhere: from the
-node, in a downstream pod, from `as_source()` and from a job loaded in another process.
+node, in a downstream pod, from `stored_source()` and from a job loaded in another process.
 The element's identifier is its Arrow type in the large variants, as text, inside the
 extension name, which is the key the type is registered under. The metadata does not repeat
 it: `"element_kind": "arrow"` (never `element_ext_name`, which names a logical type) says

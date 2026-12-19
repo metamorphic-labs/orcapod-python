@@ -1114,7 +1114,7 @@ def test_saved_context_function_keeps_its_results_and_downstream_node(
     assert (
         contextual_node.node_identity_path == job.nodes["contextual"].node_identity_path
     )
-    assert contextual_node.as_source().as_table()["result"].to_pylist() == [100]
+    assert contextual_node.stored_source().as_table()["result"].to_pylist() == [100]
     loaded.bind(sources={"input": source})
     assert loaded.run(load_only=True).ok
     for label in ("contextual", "tap"):

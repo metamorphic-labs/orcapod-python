@@ -244,7 +244,7 @@ def test_mixed_database_batches_keep_main_cadence(
         assert promotions[RESULT] == result_batches
     assert job.nodes["out"].as_table().num_rows == 5
     if pipeline_kind != "noop":
-        assert job.nodes["out"].as_source().as_table().num_rows == 5
+        assert job.nodes["out"].stored_source().as_table().num_rows == 5
 
 
 @pytest.mark.parametrize(("every", "batches"), [(1, [1] * 5), (3, [3, 2])])
@@ -292,7 +292,7 @@ def test_low_async_concurrency_preserves_durable_rows_and_pipeline_commits(
 
         assert delta_history(pipeline, PIPELINE) == commits_of(batches)
         reopened = make_job(DeltaTableDatabase(pipeline), DeltaTableDatabase(results))
-        table = reopened.nodes["out"].as_source().as_table()
+        table = reopened.nodes["out"].stored_source().as_table()
         durable_rows[concurrency] = {
             (row["tag"], row["group"], row["y"]) for row in table.to_pylist()
         }
@@ -335,7 +335,7 @@ def test_noop_result_store_keeps_pipeline_records(
     assert delta_history(tmp_path, PIPELINE) == commits_of([3, 2])
     assert not results.list_table_paths()
     assert job.nodes["out"].as_table().num_rows == 5
-    assert job.nodes["out"].as_source().as_table().num_rows == 0
+    assert job.nodes["out"].stored_source().as_table().num_rows == 0
 
 
 @pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
@@ -625,7 +625,9 @@ def test_complete_protocol_database_preserves_main_rows_and_flushes(
         19,
         22,
     ]
-    assert sorted(cast(list[int], node.as_source().as_table()["y"].to_pylist())) == [
+    assert sorted(
+        cast(list[int], node.stored_source().as_table()["y"].to_pylist())
+    ) == [
         10,
         13,
         16,

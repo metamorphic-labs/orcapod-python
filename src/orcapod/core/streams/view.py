@@ -45,7 +45,7 @@ class ViewStatus(str, Enum):
             the rows are the stored results of its inputs; inputs without one were
             skipped, so the rows may be fewer than a full run gives (ITL-1095).
         NOT_COMPUTED: Nothing is computed, or what was computed is out of date.
-        NOTHING_STORED: A stored view (``node.as_source()``) whose database holds no rows
+        NOTHING_STORED: A stored view (``node.stored_source()``) whose database holds no rows
             for its node yet.
         UNAVAILABLE: No rows can exist here: a pipeline blueprint, an input slot with no
             source bound, or a source that is not available.
@@ -65,7 +65,9 @@ STALE_NOTE = (
 )
 NOTHING_STORED_NOTE = "nothing stored; run the job"
 # A job node shows the rows of its current run only; before one it shows none (ITL-1095).
-JOB_NODE_NOT_RUN_NOTE = "not run; run() fills it; node.as_source() reads stored results"
+JOB_NODE_NOT_RUN_NOTE = (
+    "not run; run() fills it; node.stored_source() reads stored results"
+)
 BLUEPRINT_NOTE = "pipeline blueprint; run it in a PipelineJob"
 SIDE_EFFECTS_NOTE = (
     "not run; run() delivers its side effects; displaying never delivers side effects"

@@ -121,7 +121,7 @@ def test_nodes_before_a_run_show_no_rows_and_compute_nothing() -> None:
     for head in (fn_head, op_head):
         assert head.status is ViewStatus.NOT_COMPUTED
         assert "not run" in head.header()
-        assert "as_source()" in head.header()
+        assert "stored_source()" in head.header()
     assert fn_head.table.column_names == ["id", "y"]
 
 
@@ -163,7 +163,7 @@ def test_a_new_job_over_a_filled_store_shows_rows_once_its_run_reads_the_store(
     node = job.nodes["triple"]
     assert node.head(4).status is ViewStatus.NOT_COMPUTED
     # The stored view shows the stored rows meanwhile.
-    assert node.as_source().head(4).status is ViewStatus.ROWS
+    assert node.stored_source().head(4).status is ViewStatus.ROWS
     _ = job.run()
     head = node.head(4)
     assert CALLS == []
@@ -176,7 +176,7 @@ def test_a_loaded_job_shows_no_rows_until_it_runs_and_never_raises(
     tmp_path: Path,
 ) -> None:
     """A loaded job's nodes show no rows before a run (ITL-1095) and say where the
-    stored rows are; ``as_source()`` shows them."""
+    stored rows are; ``stored_source()`` shows them."""
     store = DeltaTableDatabase(base_path=tmp_path / "store")
     job = _job(store)
     _ = job.run()
@@ -190,8 +190,8 @@ def test_a_loaded_job_shows_no_rows_until_it_runs_and_never_raises(
     assert CALLS == []
     for head in (fn_head, op_head):
         assert head.status is ViewStatus.NOT_COMPUTED
-        assert "as_source()" in head.header()
-    stored = loaded.nodes["triple"].as_source().head()
+        assert "stored_source()" in head.header()
+    stored = loaded.nodes["triple"].stored_source().head()
     assert stored.status is ViewStatus.ROWS
     assert stored.header().endswith("first 10 of 25 stored rows")
 
@@ -257,7 +257,7 @@ def test_operator_node_cache_modes() -> None:
     log = _operator_node(CacheMode.LOG, store)
     log_head = log.head()
     assert log_head.status is ViewStatus.NOT_COMPUTED
-    assert "as_source()" in log_head.header()
+    assert "stored_source()" in log_head.header()
 
 
 @pytest.mark.parametrize("orchestrator", list(ORCHESTRATORS))

@@ -109,7 +109,7 @@ def run(*, load_only=False):
 
 log = Path("called")
 log.unlink(missing_ok=True)
-assert sorted(loaded.nodes["optional"].as_source().as_table()["y"].to_pylist()) == [30]
+assert sorted(loaded.nodes["optional"].stored_source().as_table()["y"].to_pylist()) == [30]
 run()
 assert not log.exists()
 
@@ -142,9 +142,9 @@ with warnings.catch_warnings():
     again = PipelineJob.load("saved-again.json", database=db)
 assert again.nodes["available"].load_status is LoadStatus.FULL
 assert again.nodes["optional"].load_status is LoadStatus.READ_ONLY
-assert sorted(again.nodes["optional"].as_source().as_table()["y"].to_pylist()) == [30]
+assert sorted(again.nodes["optional"].stored_source().as_table()["y"].to_pylist()) == [30]
 if run_method != "node":
-    assert sorted(again.nodes["available"].as_source().as_table()["y"].to_pylist()) == [20, 40]
+    assert sorted(again.nodes["available"].stored_source().as_table()["y"].to_pylist()) == [20, 40]
 assert again.run().nodes["available"].reused == 2
 assert log.read_text() == "20\\n"
 with Path("available.csv").open("a") as stream:
@@ -311,7 +311,7 @@ from orcapod.databases import DeltaTableDatabase
 
 db = DeltaTableDatabase("store")
 job = PipelineJob.load("job.json", database=db)
-assert sorted(job.nodes["downstream"].as_source().as_table()["z"].to_pylist()) == [21]
+assert sorted(job.nodes["downstream"].stored_source().as_table()["z"].to_pylist()) == [21]
 with Path("source.csv").open("a") as stream:
     stream.write("2,20\\n")
 try:

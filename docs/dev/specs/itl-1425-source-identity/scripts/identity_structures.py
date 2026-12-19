@@ -112,10 +112,12 @@ def main() -> None:
         ratio.pod(sources["arrow_table"], label="ratio")
     job.run()
     node = job.nodes["ratio"]
-    describe("derived, plain (node.as_source())", node.as_source())
+    describe("derived, plain (node.stored_source())", node.stored_source())
     describe(
         "derived, tags_as_data",
-        node.as_source(tags_as_data={"subject": "subject_copy"}, source_id="ratios"),
+        node.stored_source(
+            tags_as_data={"subject": "subject_copy"}, source_id="ratios"
+        ),
     )
 
     describe(

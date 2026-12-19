@@ -54,10 +54,10 @@ class TestFunctionNodeWithoutDatabase:
         node = FunctionJobNode(function_pod=_make_pod(), input_stream=_make_stream())
         assert node.get_all_records() is None
 
-    def test_as_source_without_database_raises(self):
+    def test_stored_source_without_database_raises(self):
         node = FunctionJobNode(function_pod=_make_pod(), input_stream=_make_stream())
         with pytest.raises(RuntimeError):
-            node.as_source()
+            node.stored_source()
 
 
 class TestFunctionNodeAttachDatabases:

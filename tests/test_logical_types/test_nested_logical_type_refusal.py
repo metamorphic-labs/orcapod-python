@@ -9,7 +9,7 @@ error that names the column or ``Class.field``, the type and ITL-1150.
 
 The positions that do keep the declared type stay accepted: a set, a list of sets and any
 logical type as a column, in a list, and as a field of a dataclass, an ``orcapod.dataclass``
-or a pydantic model, read back as declared from the node, from ``as_source()`` and from a
+or a pydantic model, read back as declared from the node, from ``stored_source()`` and from a
 job loaded in a fresh process.
 """
 
@@ -224,7 +224,7 @@ def _skeleton(value: Any) -> Any:
 
 @pytest.mark.parametrize("case", list(ACCEPTED))
 def test_an_accepted_type_reads_back_as_declared(case: str) -> None:
-    """The node, a downstream pod and ``as_source()`` read the value as it was returned."""
+    """The node, a downstream pod and ``stored_source()`` read the value as it was returned."""
     declared, value = ACCEPTED[case]
     received: list[Any] = []
 
@@ -248,7 +248,7 @@ def test_an_accepted_type_reads_back_as_declared(case: str) -> None:
 
     expected = _skeleton(value)
     node = job.nodes["produce"]
-    stored = node.as_source()
+    stored = node.stored_source()
     for stream in (node, stored):
         (_, data), *rest = list(stream.iter_data())
         assert not rest
@@ -347,7 +347,7 @@ _SCRIPT = textwrap.dedent(
         job.save(work + "/job.json")
     else:
         job = PipelineJob.load(work + "/job.json", database=DeltaTableDatabase(work + "/store"))
-    _, data = next(iter(job.nodes["produce"].as_source().iter_data()))
+    _, data = next(iter(job.nodes["produce"].stored_source().iter_data()))
     print(json.dumps({
         "value": classes.skeleton(data.as_dict()["out"]),
         "row_hash": data.content_hash().to_string(),

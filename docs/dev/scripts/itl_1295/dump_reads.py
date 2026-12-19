@@ -19,7 +19,7 @@ in-memory ephemeral database:
   database (cross-session miss: ``EmptyData`` rows).
 
 Reads: ``_fetch_joined_records()`` (table, ephemeral-miss rows), ``get_all_records()``
-with every column, ``as_source().as_table()`` with every column, and the tags and data
+with every column, ``stored_source().as_table()`` with every column, and the tags and data
 of ``_load_cached_entries()`` as Arrow tables.
 """
 
@@ -138,7 +138,7 @@ def reads(job: PipelineJob) -> dict[str, Any]:
             for k, v in fetched.empty_taginfo_rows.items()
         },
         "get_all_records": plain(node.get_all_records(all_info=True)),
-        "as_source": plain(node.as_source().as_table(all_info=True)),
+        "stored_source": plain(node.stored_source().as_table(all_info=True)),
         "loaded": tags,
     }
 

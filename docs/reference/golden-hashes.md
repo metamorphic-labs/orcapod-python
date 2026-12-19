@@ -28,7 +28,7 @@ wanted on purpose starts a new data context version. It never edits a released v
     A provisional operator (`orcapod.operators.PROVISIONAL_OPERATORS`; ITL-1266, ITL-1279)
     has an identity that no release freezes yet, and so have a provisional source
     (`orcapod.sources.PROVISIONAL_SOURCES`: `DerivedSource` in both forms, plain from
-    `node.as_source()` and with `tags_as_data`, ITL-1331; `PollingSource`, ITL-1314) and a
+    `node.stored_source()` and with `tags_as_data`, ITL-1331; `PollingSource`, ITL-1314) and a
     provisional library value type (`provisional` of `contexts/logical_types.json`: NumPy
     arrays, torch tensors, pandas and Polars frames and series; ITL-1324). The golden values
     of every case that depends on one, its own hashes and those of every step downstream of
@@ -223,7 +223,7 @@ rewrites these files in place.
   `semantic:type`, `schema:single_field`, `arrow:extension_no_values`,
   `pipeline:join_key_nullability` (its `merge_join.*` entries),
   `schema:key_policy_identity` (its `derived_tags_as_data.*` entries) and
-  `pipeline:default_source_ids` (its `as_source[...]` entries).
+  `pipeline:default_source_ids` (its `stored_source[...]` entries).
 - **No `PollingSource` values.** No case builds a `PollingSource` (ITL-1314): its pins were
   removed rather than kept provisional, and the tool refuses a case that builds one, declared
   or not. Of the provisional sources only `DerivedSource` is declarable

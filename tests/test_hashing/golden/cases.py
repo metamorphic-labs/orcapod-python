@@ -3403,7 +3403,7 @@ def pipeline_default_source_ids() -> dict[str, Any]:
     """Pin the default source ids built from a hash (ITL-957).
 
     A default id uses the versioned source kind and the labelled input hash.
-    The provisional ``pipeline_default_source_ids_as_source`` case covers
+    The provisional ``pipeline_default_source_ids_stored_source`` case covers
     sources over stored job records.
     """
     import polars as pl
@@ -3435,7 +3435,7 @@ def pipeline_default_source_ids() -> dict[str, Any]:
 
 
 @case("pipeline", "default_source_ids", provisional=("DerivedSource",))
-def pipeline_default_source_ids_as_source() -> dict[str, Any]:
+def pipeline_default_source_ids_stored_source() -> dict[str, Any]:
     """Pin the default ids and content hashes of provisional plain derived sources."""
     from orcapod import PipelineJob
     from orcapod.databases import InMemoryArrowDatabase
@@ -3450,7 +3450,8 @@ def pipeline_default_source_ids_as_source() -> dict[str, Any]:
         golden_adjust.pod(joined, label="adjust")
     job.run()
     for kind, label in (("operator_node", "joined"), ("function_node", "adjust")):
-        source = job.nodes[label].as_source()
+        source = job.nodes[label].stored_source()
+        # Keep the existing golden keys so the API rename preserves the pinned entries.
         out[f"as_source[{kind}].source_id"] = source.source_id
         out[f"as_source[{kind}].content_hash"] = source.content_hash().to_string()
     return out

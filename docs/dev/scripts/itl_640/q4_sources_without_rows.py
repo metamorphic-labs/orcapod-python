@@ -157,13 +157,13 @@ def main(root: Path) -> None:
         f, opn = job.nodes["f"], job.nodes["op"]
         report(f"[{kind}] function job node, before run", f, with_rows=False)
         report(f"[{kind}] operator job node, before run", opn, with_rows=False)
-        report(f"[{kind}] f.as_source(), before run", f.as_source())
-        report(f"[{kind}] op.as_source(), before run", opn.as_source())
+        report(f"[{kind}] f.stored_source(), before run", f.stored_source())
+        report(f"[{kind}] op.stored_source(), before run", opn.stored_source())
         job.run()
         report(f"[{kind}] function job node, after run", f)
         report(f"[{kind}] operator job node, after run", opn)
-        report(f"[{kind}] f.as_source(), after run", f.as_source())
-        report(f"[{kind}] op.as_source(), after run", opn.as_source())
+        report(f"[{kind}] f.stored_source(), after run", f.stored_source())
+        report(f"[{kind}] op.stored_source(), after run", opn.stored_source())
         slot = job.nodes.get("s")
         if slot is not None:
             report(f"[{kind}] input slot of the job (bound)", slot)
@@ -174,8 +174,8 @@ def main(root: Path) -> None:
         )
         cached = CachedSource(source, cache_database=cache_db)
         report(f"[{kind}] CachedSource over the ArrowTableSource", cached)
-        cached_derived = CachedSource(f.as_source(), cache_database=cache_db)
-        report(f"[{kind}] CachedSource over f.as_source()", cached_derived)
+        cached_derived = CachedSource(f.stored_source(), cache_database=cache_db)
+        report(f"[{kind}] CachedSource over f.stored_source()", cached_derived)
 
     slot = SourceNode(
         name="declared", tag_schema=Schema({"k": int}), data_schema=Schema({"x": int})

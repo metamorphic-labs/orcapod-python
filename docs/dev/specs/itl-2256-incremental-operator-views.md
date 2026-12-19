@@ -13,7 +13,7 @@ operator caches).
 
 A per-unit view is an operator over a node's stored results: typically
 `results.join(units)`, where `results` holds a function's results for some units (a job
-node, or another job's `node.as_source()`) and `units` is a large keyed table. Two costs
+node, or another job's `node.stored_source()`) and `units` is a large keyed table. Two costs
 grow with the full data, not with the work asked for:
 
 1. The join reads every row of the large table, although only the rows whose join keys
@@ -120,7 +120,7 @@ A live SpiralDB measurement would need a provisioned throwaway table, as describ
 ### What "new since the last run" is
 
 The view's input that grows is a node's stored results (a function node's pipeline table,
-read through `node.as_source()` or as the job node itself). A run of that node adds rows for
+read through `node.stored_source()` or as the job node itself). A run of that node adds rows for
 new inputs and, for an input computed again, a newer record of the same lineage. The
 `DerivedSource` serves the most recent readable record per lineage (ITL-1564). So, between two
 runs of the view, the input changes by:

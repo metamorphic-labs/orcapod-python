@@ -9,7 +9,7 @@ For each Arrow type T, a source with tags ``k`` (T) and ``n`` (int64) and data `
   (``as_table``) and as ``iter_data`` tags hold it;
 * ``stored``: ``k`` in every stored table of the database that has a ``k`` column, read
   directly;
-* ``as_source``: ``node.as_source().as_table()``;
+* ``stored_source``: ``node.stored_source().as_table()``;
 * ``reuse``: a NEW job object over the same database, same graph, run again: the run
   summary's computed / reused counts, and ``k`` as presented;
 * ``load_only``: another new job, ``run(load_only=True)``;
@@ -208,9 +208,9 @@ def measure(name: str, values: Any, kind: str) -> None:
             results[f"run {label} iter_data"] = attempt(
                 label, lambda: iter_k(job, label), want
             )
-            results[f"run {label} as_source"] = attempt(
+            results[f"run {label} stored_source"] = attempt(
                 label,
-                lambda: exact(job.nodes[label].as_source().as_table().column("k")),
+                lambda: exact(job.nodes[label].stored_source().as_table().column("k")),
                 want,
             )
         try:

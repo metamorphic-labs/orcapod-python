@@ -121,7 +121,7 @@ async def test_a_run_commits_a_manually_attached_operator_log(
     )
     await _run(job, runner)
     node = job.nodes["grouped"]
-    assert node.as_table().num_rows == node.as_source().as_table().num_rows == 2
+    assert node.as_table().num_rows == node.stored_source().as_table().num_rows == 2
     for prefix in ("job", "mine"):
         logs = list((tmp_path / prefix).rglob("_delta_log"))
         assert len(logs) == 1

@@ -668,7 +668,7 @@ def test_stored_derived_sources_register_by_object() -> None:
         with PipelineJob(database=InMemoryArrowDatabase()) as job:
             increment.pod(_dict(x), label="result")
         job.run()
-        return job.result.as_source()
+        return job.result.stored_source()
 
     first, second = derived(1), derived(100)
     assert first.source_id == second.source_id

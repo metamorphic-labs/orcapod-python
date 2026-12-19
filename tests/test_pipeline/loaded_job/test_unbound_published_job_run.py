@@ -100,10 +100,10 @@ def _stored_source(job: PipelineJob, root: Path, naming: str) -> DerivedSource:
     node = job.nodes["calculated"]
     assert isinstance(node, FunctionJobNode)
     if naming == "default":
-        return node.as_source()
+        return node.stored_source()
     if naming == "uri":
-        return node.as_source(source_id=(root / "stored_readings").as_uri())
-    return node.as_source(source_id="stored_readings")
+        return node.stored_source(source_id=(root / "stored_readings").as_uri())
+    return node.stored_source(source_id="stored_readings")
 
 
 def _operator(job: PipelineJob, label: str) -> OperatorJobNode:
@@ -153,7 +153,7 @@ def test_load_only_reports_unbound_branches_and_runs_after_bind(
     assert all(
         "'readings'" in warning and "'other'" not in warning for warning in warnings[2:]
     )
-    assert all("node.as_source()" not in warning for warning in warnings)
+    assert all("node.stored_source()" not in warning for warning in warnings)
 
 
 @pytest.mark.parametrize("loader", ["repository", "file"])
@@ -181,7 +181,9 @@ def test_load_only_reports_job_backed_source_and_runs_after_bind(
     warnings = _binding_warnings(stderr)
     assert len(warnings) == 2
     for warning in warnings:
-        assert all(word in warning for word in (label, "selected", "node.as_source()"))
+        assert all(
+            word in warning for word in (label, "selected", "node.stored_source()")
+        )
 
 
 @pytest.mark.parametrize("load_only", [False, True])
@@ -232,7 +234,7 @@ def test_unbound_stored_result_slot_stays_job_backed_through_compile() -> None:
     assert upstream.run().ok
     node = upstream.nodes["calculated"]
     assert isinstance(node, FunctionJobNode)
-    stored = node.as_source(source_id="stored_readings")
+    stored = node.stored_source(source_id="stored_readings")
     job = PipelineJob(name="downstream_readings", database=db)
     with job:
         _ = stored.select_data_columns(["total", "difference"], label="selected")
@@ -245,7 +247,7 @@ def test_unbound_stored_result_slot_stays_job_backed_through_compile() -> None:
     assert isinstance(compiled, SourceJobNode)
     summary = job.run(load_only=True)
     assert summary.job_backed_sources == ("stored_readings",)
-    assert "node.as_source()" in repr(summary)
+    assert "node.stored_source()" in repr(summary)
     blueprint = SourceJobNode.from_stream(compiled.as_node())
     assert blueprint.bound_source is None
     assert [slot.job_backed for slot in unbound_slots([blueprint])] == [True]
@@ -321,7 +323,7 @@ def test_blocked_target_warns_about_failed_upstream_rows_and_keeps_commits(
     reopened.bind(sources={"left": left})
     upstream = reopened.nodes["calculated"]
     assert isinstance(upstream, FunctionJobNode)
-    assert upstream.as_source().as_table().select(
+    assert upstream.stored_source().as_table().select(
         ["total", "difference"]
     ).to_pylist() == [{"total": 11, "difference": 5}]
 
@@ -672,7 +674,7 @@ def _verify_derived_run(root: Path, loader: str, naming: str) -> None:
     assert skipped.ran_nothing
     assert skipped.unbound_sources == skipped.job_backed_sources == (slot,)
     assert skipped.skipped_nodes == ("selected",)
-    assert "node.as_source()" in repr(skipped)
+    assert "node.stored_source()" in repr(skipped)
     _assert_target_skipped(
         selected,
         {slot},
