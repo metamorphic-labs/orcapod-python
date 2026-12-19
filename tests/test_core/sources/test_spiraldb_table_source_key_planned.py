@@ -318,16 +318,21 @@ class TestRestrictions:
 
         assert _keys(table) == [(h, p, u) for h, p, u in _all_keys() if h == "h2"]
 
-    def test_head_of_a_marked_table_stops_its_key_scan_at_the_limit(
+    def test_head_of_a_marked_table_reads_its_first_rows_directly(
         self, project, budget
     ):
+        """A marked table's preview reads its first rows with no key-planned scan.
+
+        A read of the first rows starts with direct requests whatever the table's
+        mark (ITL-2331).
+        """
         mark_key_planned(project.table_id)
 
         head = _source().head(2)
 
-        assert len(head.as_table()) == 2
-        (key_scan,) = _key_scans()
-        assert key_scan.limit == 2
+        assert _keys(head.as_table()) == _all_keys()[:2]
+        assert _key_scans() == []
+        assert [r.limit for r in _full_scans()] == [2]
 
 
 class TestPieces:

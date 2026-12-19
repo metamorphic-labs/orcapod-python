@@ -1,0 +1,31 @@
+table: key (version string, probe int64, unit int64), 1200 rows, v = 1,048,576 random bytes, about 1200 MiB of values, written in 12 overlapping writes (write w holds the units equal to w mod 12); limit 20
+write 1: 16.8 s
+write 2: 12.4 s
+write 3: 13.2 s
+write 4: 14.5 s
+write 5: 12.6 s
+write 6: 14.0 s
+write 7: 13.5 s
+write 8: 13.1 s
+write 9: 13.2 s
+write 10: 13.4 s
+write 11: 13.4 s
+write 12: 14.7 s
+[1. SDK: one scan of every column, limit=20, batch_rows=8192] rows=- seconds=31.86 first_rows_requests=[] key_scans=0 ERROR=ArrowInvalid: External error: Scandal:Internal (message: C Data interface error: Cannot get next batch from input stream. Error code: 22. Producer error: External error: Scandal:BudgetExceeded (message: the Keyed scan work needs more than the request's memory budget of 512 MiB))
+[2. SDK: one scan of the key columns, every row] rows=1200 seconds=0.75 first_rows_requests=[] key_scans=0
+  log INFO: SpiralDB refused a request of 20 rows of table <redacted>/<redacted>/<redacted> above its request memory budget; reading its first 20 rows in smaller requests
+[3. Orcapod limit=20 as_table()] rows=20 seconds=61.80 first_rows_requests=[20, 9, 4, 4, 1] key_scans=0
+  rows=20 expected=20 distinct_keys=20 key_order=True keys_match=True gen_matches_write=True
+  table marked as key planned after 3: False
+  budget retry shown: the scan of 1 was refused, and 3 read on retrying
+  log INFO: SpiralDB refused a request of 20 rows of table <redacted>/<redacted>/<redacted> above its request memory budget; reading its first 20 rows in smaller requests
+[4. Orcapod limit=20 as_table(), table marked] rows=20 seconds=66.57 first_rows_requests=[20, 9, 4, 4, 1] key_scans=0
+  rows=20 expected=20 distinct_keys=20 key_order=True keys_match=True gen_matches_write=True
+  log INFO: SpiralDB refused a request of 20 rows of table <redacted>/<redacted>/<redacted> above its request memory budget; reading its first 20 rows in smaller requests
+[5. Orcapod head(20)] rows=20 seconds=62.04 first_rows_requests=[20, 9, 4, 4, 1] key_scans=0
+  rows=20 expected=20 distinct_keys=20 key_order=True keys_match=True gen_matches_write=True
+  head note: 'first 20 rows of about 1,200'
+  log INFO: SpiralDB refused a request of 20 rows of table <redacted>/<redacted>/<redacted> above its request memory budget; reading its first 20 rows in smaller requests
+[6. migration script first_rows_digest] rows=- seconds=59.55 first_rows_requests=[20, 9, 4, 4, 1] key_scans=0
+  digest equals the hash of the first 20 rows read key by key: True
+table dropped, open by id: gone

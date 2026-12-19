@@ -104,6 +104,11 @@ RULES = {
     "(message: the Keyed scan work needs more than the request's memory budget of "
     "<bytes>)', with no 'External error: ' prefix and no cause (spiral-sdk 0.16.82, "
     "December 15, 2026, ITL-2319; modelled by key_range_budget)",
+    "limited-budget": "on a large keyed table written in many overlapping writes, "
+    "SpiralDB's work for a scan grows with the rows it asks for: a direct scan with "
+    "limit=10 reads, one with limit=100000 is refused, and so is a scan of the key "
+    "columns alone (ops measurement on spiral-sdk 0.16.80, December 15, 2026, ITL-2331; "
+    "modelled by limited_row_budget)",
     "list": "the documented listing filters a dataset and pages; a page can be empty "
     "(documented, not seen)",
     "table-metadata": "spiral-sdk 0.16.78 (November 26, 2026): get_metadata and "
@@ -176,6 +181,8 @@ class ScanRecord:
     # The scan's fragment rows (``fragment_row_budget``), and whether it was refused.
     fragment_rows: int = 0
     refused: bool = False
+    # The ``batch_rows`` it asked for (ITL-2331).
+    batch_rows: int | None = None
 
     @property
     def kwargs(self) -> dict[str, Any]:
@@ -207,6 +214,13 @@ fragment_row_budget: int | None = None
 # one range without them, or, when more, the values its filter's disjunctions compare
 # with one key column (``_planned_key_ranges``).
 key_range_budget: int | None = None
+# The most rows a scan may ask for before SpiralDB refuses it for its request memory
+# budget (``limited-budget``), or ``None`` for no such budget: the rows its key ranges
+# and filter select, at most its ``limit``, whatever its columns (key-only scans included). ``limited_refusal`` says when it is refused:
+# ``"planning"`` (``KeyedTable.scan()`` itself, ``planning-budget``'s error) or
+# ``"read"`` (after ``refuse_after_batches`` batches, ``budget``'s error).
+limited_row_budget: int | None = None
+limited_refusal = "planning"
 # How many batches a refused scan hands out before the refusal (``budget``).
 refuse_after_batches = 1
 # Rows per batch a scan hands out (the service's batches follow its stored fragments).
@@ -1330,6 +1344,11 @@ class FakeKeyedTable:
             rows = ranged  # without a filter the replay above is the result
         if columns is not None:
             rows = rows.select(columns)
+        asked = rows.num_rows if limit is None else min(limit, rows.num_rows)
+        over = limited_row_budget is not None and asked > limited_row_budget
+        if over and limited_refusal == "planning":
+            planning_refusals.append(planned)
+            raise SpiralError(_PLANNING_REFUSAL)
         if limit is not None:
             rows = rows.slice(0, limit)
         record = ScanRecord(
@@ -1341,11 +1360,14 @@ class FakeKeyedTable:
             key_ranges=key_ranges,
             range_rows=range_rows,
             fragment_rows=fragments,
+            batch_rows=batch_rows,
         )
         size = (
             scan_batch_rows if batch_rows is None else min(batch_rows, scan_batch_rows)
         )
-        refused = fragment_row_budget is not None and fragments > fragment_row_budget
+        refused = over or (
+            fragment_row_budget is not None and fragments > fragment_row_budget
+        )
         return FakeScan(rows, record, size, ranged_bytes, refused)
 
     def _fragment_rows(

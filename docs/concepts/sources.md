@@ -808,9 +808,13 @@ that is smaller, it says `of more than 100,000`), `all 4 rows, sorted
 by tags` when the unrestricted source reads no more than that, or `10 matching rows read,
 sorted by tags (where sensor_id=106); total not counted` with `where=`. A restricted
 preview uses one scan to get the rows and leaves the matching total unknown. The unsorted
-unrestricted `head()` says `first 10 rows of about 25,000`. Tag columns come first, and
-the line above the table names them. To see more rows, use `as_df()` with a `limit=` or
-`where=` source.
+unrestricted `head()` says `first 10 rows of about 25,000`. On a large table written in
+many overlapping writes, SpiralDB may refuse the count of its keys for its request memory
+budget: the notebook preview then shows its rows and says `10 rows read, sorted by tags;
+row count not available` (an unsorted `head()` says `first 10 rows; row count not
+available`).
+Tag columns come first, and the line above the table names them. To see more rows, use
+`as_df()` with a `limit=` or `where=` source.
 
 **Restrictions are not part of identity.** `where`, `limit` and `asof` choose rows of the
 same table, so two sources on one table have the same `source_id` and `content_hash`
@@ -1203,6 +1207,24 @@ print(Condition.of(day=day, started=started, recorded=recorded))
   fastest puts the selective key columns first in the key: a restriction on them is a
   key range from the start. Writing a table in fewer writes over disjoint keys (each at
   most 512 MiB, SpiralDB's limit for one write) lets SpiralDB read it in one scan.
+- **The first rows of a large table.** On such a table SpiralDB's work for a request
+  grows with the rows it asks for, and a large enough table refuses even the scan of its
+  key columns. So a read of the first rows (`limit=` with no `where=`, and `head()`)
+  does not start with the key-planned read: it asks SpiralDB directly for the first `n`
+  rows, in batches of at most `n` rows. When SpiralDB refuses a request for its budget,
+  the next request asks for half as many rows and goes on after the last row read, at
+  the same table version, so no row is repeated or left out. When even a request of one
+  row is refused, the rest is read in key-planned pieces that stop at `n` rows, after
+  the last row read, where SpiralDB reads the scan of the first `n` keys; when it
+  refuses that too, the read raises `SpiralDBScanTooLargeError`, naming the table, the
+  limit and the rows read before the refusal (a smaller limit may still read). A key
+  column that takes no key range (a float) cannot go on after a row read: there the read
+  raises at once. Where SpiralDB refuses even a request of one row and a scan or a piece
+  of one key, the read raises `SpiralDBScanTooLargeError` (naming the table, the limit
+  and the rows read) and no read gets past it: that needs a change on SpiralDB's side.
+  Such a read neither uses nor sets the table's key-planned mark. `limit=` with `where=`
+  reads as described above, and so does an unrestricted read that only `max_rows`
+  bounds.
 - **Exact values.** An integer column takes a Python `int`, a float column takes a Python
   `float`, a date column takes a `datetime.date`, and a timestamp column takes a
   `datetime.datetime`. A float column without a logical type also takes a Python `int`.
