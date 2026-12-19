@@ -321,7 +321,11 @@ class TestRestrictions:
     def test_head_of_a_marked_table_reads_its_first_rows_directly(
         self, project, budget
     ):
-        # A read of the first rows never takes the key-planned path (ITL-2331).
+        """A marked table's preview reads its first rows with no key-planned scan.
+
+        A read of the first rows starts with direct requests whatever the table's
+        mark (ITL-2331).
+        """
         mark_key_planned(project.table_id)
 
         head = _source().head(2)

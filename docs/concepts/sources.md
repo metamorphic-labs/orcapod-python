@@ -810,7 +810,9 @@ sorted by tags (where sensor_id=106); total not counted` with `where=`. A restri
 preview uses one scan to get the rows and leaves the matching total unknown. The unsorted
 unrestricted `head()` says `first 10 rows of about 25,000`. On a large table written in
 many overlapping writes, SpiralDB may refuse the count of its keys for its request memory
-budget: the preview then shows its rows and says `first 10 rows; row count not available`.
+budget: the notebook preview then shows its rows and says `10 rows read, sorted by tags;
+row count not available` (an unsorted `head()` says `first 10 rows; row count not
+available`).
 Tag columns come first, and the line above the table names them. To see more rows, use
 `as_df()` with a `limit=` or `where=` source.
 
@@ -1217,10 +1219,12 @@ print(Condition.of(day=day, started=started, recorded=recorded))
   refuses that too, the read raises `SpiralDBScanTooLargeError`, naming the table, the
   limit and the rows read before the refusal (a smaller limit may still read). A key
   column that takes no key range (a float) cannot go on after a row read: there the read
-  raises at once. Where SpiralDB refuses even a request of one row and a scan of one
-  key, no read gets past it: that needs a change on SpiralDB's side. Such a read neither
-  uses nor sets the table's key-planned mark. `limit=` with `where=` reads as described
-  above, and so does an unrestricted read that only `max_rows` bounds.
+  raises at once. Where SpiralDB refuses even a request of one row and a scan or a piece
+  of one key, the read raises `SpiralDBScanTooLargeError` (naming the table, the limit
+  and the rows read) and no read gets past it: that needs a change on SpiralDB's side.
+  Such a read neither uses nor sets the table's key-planned mark. `limit=` with `where=`
+  reads as described above, and so does an unrestricted read that only `max_rows`
+  bounds.
 - **Exact values.** An integer column takes a Python `int`, a float column takes a Python
   `float`, a date column takes a `datetime.date`, and a timestamp column takes a
   `datetime.datetime`. A float column without a logical type also takes a Python `int`.

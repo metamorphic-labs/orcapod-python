@@ -1640,6 +1640,9 @@ class SpiralDBTableSource(RootSource):
         bound = "" if limit is None else f" (limit={limit:,})"
         too_many = f"the table has more than {cap or 0:,} rows{bound}"
         scan_limit = limit
+        # Whether the scan reads one row past the cap to count: a read of the whole
+        # table, never one of its first rows, even when the limit equals cap + 1.
+        cap_probe = cap is not None and not count_first
         if cap is not None and count_first:
             # Before any row is handed on (so no row reaches a function of a job that
             # would fail). Counting stops one past the cap.
@@ -1685,9 +1688,7 @@ class SpiralDBTableSource(RootSource):
                 asof=asof,
                 columns=read_columns,
                 max_scan_bytes=max_scan_bytes,
-                # One row past the cap is a read of the whole table, not of its
-                # first rows.
-                limit_bounds_whole_read=scan_limit != limit,
+                limit_bounds_whole_read=cap_probe,
             )
         )
         if self._coalesce_batches:
