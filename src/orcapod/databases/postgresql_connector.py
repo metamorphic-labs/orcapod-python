@@ -41,7 +41,11 @@ from orcapod.databases.utils import (
     sql_table_identifier,
     unquote_sql_identifier,
 )
-from orcapod.errors import OrcapodDatabaseError, UnstorableTableNameError
+from orcapod.errors import (
+    OrcapodDatabaseError,
+    SavedCredentialError,
+    UnstorableTableNameError,
+)
 from orcapod.types import ColumnInfo
 from orcapod.utils.lazy_module import LazyModule
 
@@ -394,39 +398,87 @@ def _parse_dsn(dsn: str) -> list[psycopg.pq.ConninfoOption]:
     raise ProgrammingError("Invalid PostgreSQL connection string.")
 
 
-_DSN_SECRET_KEYS = frozenset({"password", "sslpassword", "oauth_client_secret"})
+# Reader-owned libpq parameters (ITL-2143; docs/dev/specs/itl-2143-postgres-dsn-credentials.md):
+# a saved connection string says where to connect, never who the reader is or how
+# they prove it. Each is omitted on save and refused on load.
+_DSN_SECRET_KEYS = frozenset(
+    {
+        "password",
+        "sslpassword",
+        "oauth_client_secret",
+        "scram_client_key",
+        "scram_server_key",
+    }
+)
+# Settings that hold no secret but choose or control the reader's credential.
+_DSN_CREDENTIAL_SOURCE_KEYS = frozenset(
+    {
+        "passfile",
+        "service",
+        "servicefile",
+        "sslcert",
+        "sslkey",
+        "sslcertmode",
+        "krbsrvname",
+        "gsslib",
+        "gssdelegation",
+        "oauth_issuer",
+        "oauth_client_id",
+        "oauth_scope",
+        "sslkeylogfile",
+    }
+)
+_DSN_READER_OWNED_KEYS = _DSN_SECRET_KEYS | _DSN_CREDENTIAL_SOURCE_KEYS
+
+
+def _dsn_options(dsn: str) -> dict[str, Any] | None:
+    """Return the parameters psycopg reads from the whole string.
+
+    ``None`` when the string cannot be checked: it holds a NUL (libpq stops there) or
+    psycopg cannot parse it. Raises ``ImportError`` when psycopg is unavailable.
+    """
+    if "\0" in dsn:
+        return None
+    from psycopg import Error
+    from psycopg.conninfo import conninfo_to_dict
+
+    try:
+        return conninfo_to_dict(dsn)
+    except (Error, UnicodeError):
+        return None
 
 
 def _dsn_for_save(dsn: str) -> str:
-    """Omit secret parameters when psycopg can parse the full string."""
-    # libpq stops at a NUL, so parsing it would lose the rest of the string.
-    if "\0" in dsn:
-        return dsn
+    """Omit reader-owned parameters when psycopg can parse the full string."""
     try:
-        from psycopg import Error
-        from psycopg.conninfo import conninfo_to_dict, make_conninfo
+        options = _dsn_options(dsn)
     except ImportError:
         return dsn
+    if options is None or _DSN_READER_OWNED_KEYS.isdisjoint(options):
+        return dsn
+    from psycopg.conninfo import make_conninfo
 
-    try:
-        options = conninfo_to_dict(dsn)
-    except (Error, UnicodeError):
-        return dsn
-    if _DSN_SECRET_KEYS.isdisjoint(options):
-        return dsn
     return make_conninfo(
         "",
-        **{key: value for key, value in options.items() if key not in _DSN_SECRET_KEYS},
+        **{
+            key: value
+            for key, value in options.items()
+            if key not in _DSN_READER_OWNED_KEYS
+        },
     )
 
 
 def dsn_may_hold_secret(dsn: str) -> bool:
-    """Say whether a connection string holds, or may hold, a secret parameter.
+    """Say whether a connection string holds, or may hold, a reader-owned parameter.
 
-    True when psycopg parses the full string and finds a top-level `password`,
-    `sslpassword` or `oauth_client_secret`, and also when the string cannot be
-    checked (it holds a NUL, which libpq stops at, or psycopg cannot parse it).
-    False when psycopg is unavailable: no connection can be opened then.
+    True when psycopg parses the full string and finds a top-level secret
+    (`password`, `sslpassword`, `oauth_client_secret`, `scram_client_key`,
+    `scram_server_key`) or a setting that chooses or controls a credential
+    (`passfile`, `service`, `servicefile`, `sslcert`, `sslkey`, `sslcertmode`,
+    `krbsrvname`, `gsslib`, `gssdelegation`, `oauth_issuer`, `oauth_client_id`,
+    `oauth_scope`, `sslkeylogfile`), and also when the string cannot be checked (it
+    holds a NUL, which libpq stops at, or psycopg cannot parse it). False when
+    psycopg is unavailable: no connection can be opened then.
 
     Args:
         dsn: A libpq connection string or URI.
@@ -434,18 +486,48 @@ def dsn_may_hold_secret(dsn: str) -> bool:
     Returns:
         Whether the string must not be used to connect on a reader's behalf.
     """
-    if "\0" in dsn:
-        return True
     try:
-        from psycopg import Error
-        from psycopg.conninfo import conninfo_to_dict
+        options = _dsn_options(dsn)
     except ImportError:
         return False
+    return options is None or not _DSN_READER_OWNED_KEYS.isdisjoint(options)
+
+
+def refuse_saved_dsn(dsn: str) -> None:
+    """Refuse a saved connection string that chooses or holds the reader's credential.
+
+    The error names the reader-owned parameters found, sorted, and never a value or
+    any other part of the string. Nothing is refused when psycopg is unavailable: no
+    connection can be opened then.
+
+    Args:
+        dsn: A connection string read from a saved configuration.
+
+    Raises:
+        SavedCredentialError: If the string holds a reader-owned parameter, or
+            cannot be checked.
+    """
     try:
-        options = conninfo_to_dict(dsn)
-    except (Error, UnicodeError):
-        return True
-    return not _DSN_SECRET_KEYS.isdisjoint(options)
+        options = _dsn_options(dsn)
+    except ImportError:
+        return
+    if options is None:
+        raise SavedCredentialError(
+            "the saved PostgreSQL connection string cannot be checked for "
+            "credentials (it cannot be parsed); bind your own source, or pass your "
+            "own database, built with your own connection string"
+        )
+    found = sorted(_DSN_READER_OWNED_KEYS.intersection(options))
+    if found:
+        names = ", ".join(repr(name) for name in found)
+        raise SavedCredentialError(
+            f"the saved PostgreSQL connection string sets {names}, which a saved "
+            "job never holds: a password, key or credential source is the reader's "
+            "own. Remove them from the saved file and supply credentials from your "
+            "own environment (PGPASSWORD, PGPASSFILE, PGSERVICE, PGSERVICEFILE, "
+            "PGSSLCERT, PGSSLKEY, a password file or a service file), or bind your "
+            "own source"
+        )
 
 
 def _psycopg_server(dsn: str) -> tuple[str, str]:
@@ -1179,10 +1261,12 @@ class PostgreSQLConnector:
     def to_config(self) -> dict[str, Any]:
         """Serialize libpq connection settings.
 
-        When psycopg parses the full DSN and finds a top-level `password`,
-        `sslpassword`, or `oauth_client_secret`, serialize the remaining settings.
-        Save the original DSN verbatim if psycopg is unavailable, the full DSN
-        cannot be parsed, or none of those parameters is present.
+        When psycopg parses the full DSN, omit every reader-owned parameter (a
+        secret such as `password`, or a setting that chooses or controls a
+        credential, such as `passfile`, `service` or `sslkey`; ITL-2143) and
+        serialize the remaining settings. Save the original DSN verbatim if
+        psycopg is unavailable, the full DSN cannot be parsed, or none of those
+        parameters is present; ``from_config`` refuses a string it cannot check.
         """
         return self.config_for_resave(
             {"connector_type": "postgresql", "dsn": self._dsn}
@@ -1198,10 +1282,21 @@ class PostgreSQLConnector:
 
     @classmethod
     def from_config(cls, config: dict[str, Any]) -> PostgreSQLConnector:
-        """Reconstruct a PostgreSQLConnector from a config dict."""
+        """Reconstruct a PostgreSQLConnector from a config dict.
+
+        Raises:
+            ValueError: If the config is not a PostgreSQL connector's.
+            SavedCredentialError: If the saved connection string holds a
+                reader-owned parameter (ITL-2143) or cannot be checked, before
+                anything connects.
+        """
         if config.get("connector_type") != "postgresql":
             raise ValueError(
                 f"Expected connector_type 'postgresql', got "
                 f"{config.get('connector_type')!r}"
             )
-        return cls(dsn=config["dsn"])
+        dsn = config["dsn"]
+        if isinstance(dsn, str):
+            # A saved string never chooses the reader's credential (ITL-2143).
+            refuse_saved_dsn(dsn)
+        return cls(dsn=dsn)

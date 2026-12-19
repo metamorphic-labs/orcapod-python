@@ -24,7 +24,10 @@ from orcapod.core.data_tags import TagOnlyColumns
 from orcapod.core.sources.base import saved_tag_only_columns
 from orcapod.core.sources.db_table_source import DBTableSource
 from orcapod.core.sources.source_ids import joined_location
-from orcapod.databases.postgresql_connector import PostgreSQLConnector
+from orcapod.databases.postgresql_connector import (
+    PostgreSQLConnector,
+    refuse_saved_dsn,
+)
 from orcapod.protocols.db_connector_protocol import DBConnectorProtocol
 
 if TYPE_CHECKING:
@@ -291,7 +294,15 @@ class PostgreSQLTableSource(DBTableSource):
 
         Returns:
             A new ``PostgreSQLTableSource`` instance.
+
+        Raises:
+            SavedCredentialError: If the saved connection string holds a
+                reader-owned parameter (ITL-2143) or cannot be checked, before
+                anything connects.
         """
+        dsn = config.get("dsn")
+        if isinstance(dsn, str):
+            refuse_saved_dsn(dsn)
         return cls._from_saved_name(
             config,
             lambda name: cls(
