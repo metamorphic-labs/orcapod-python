@@ -25,9 +25,8 @@ import pytest
 
 from orcapod import PipelineJob, col, function_pod
 from orcapod.databases import DeltaTableDatabase
-from orcapod.errors import SourceTooLargeError
 from orcapod.pipeline.async_orchestrator import AsyncPipelineOrchestrator
-from orcapod.sources import SpiralDBTableSource
+from orcapod.sources import SpiralDBTableSource, SpiralDBTooManyRowsError
 
 _SETTINGS = (
     "ORCAPOD_SPIRALDB_TEST_PROJECT",
@@ -118,7 +117,7 @@ def test_a_whole_table_over_the_cap_is_refused_without_reading():
     source = _live_source(max_rows=10)
 
     start = time.monotonic()
-    with pytest.raises(SourceTooLargeError, match="limit="):
+    with pytest.raises(SpiralDBTooManyRowsError, match="limit="):
         source.as_table()
     assert time.monotonic() - start < 10
 

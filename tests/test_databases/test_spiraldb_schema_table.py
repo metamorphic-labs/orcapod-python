@@ -247,7 +247,8 @@ _PATHS = {
     "bounded count": lambda: (
         SpiralDBKeyedConnector("p").lookup_table("units").count_rows(at_most=1)
     ),
-    "listing": lambda: SpiralDBKeyedConnector("p").get_table_names(),
+    # A listing reads no schema table (ITL-2267): the explicit check does.
+    "schema table check": lambda: SpiralDBKeyedConnector("p").check_schema_table(),
 }
 
 

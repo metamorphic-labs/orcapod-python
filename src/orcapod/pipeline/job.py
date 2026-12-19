@@ -3046,6 +3046,21 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text, encoding="utf-8", newline="\n")
 
+    def to_json(self) -> str:
+        """Return this job as the JSON document ``save`` writes (ITL-2267).
+
+        Exactly the text ``save(path)`` writes to its file: topology, bindings
+        metadata and run state, in the saved-job format.
+
+        Raises:
+            ValueError: If no compiled pipeline exists, or a source cannot save its
+                configuration exactly (as ``save`` refuses).
+            RuntimeError: If an operation that changes the job was interrupted
+                (as ``save`` refuses; ITL-2208, ITL-2210).
+        """
+        self._refuse_use_if_interrupted("save")
+        return self._saved_text()
+
     def _saved_text(self) -> str:
         """Encode the job in its saved-job format.
 

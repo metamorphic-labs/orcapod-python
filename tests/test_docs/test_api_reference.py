@@ -21,6 +21,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 PUBLIC_MODULES = (
     "orcapod",
     "orcapod.databases",
+    "orcapod.databases.spiraldb_keyed",
     "orcapod.errors",
     "orcapod.nodes",
     "orcapod.operators",

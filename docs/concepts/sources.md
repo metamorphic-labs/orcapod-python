@@ -782,8 +782,11 @@ hashes, `explain()` and a `head(0)` that asks for no row hash, and a step built 
 are read.
 
 **The row cap.** One read returns at most `max_rows` rows (default 100,000). A read that
-would return more raises `SourceTooLargeError`, which says so and gives the ways out:
-`limit=`, `where=`, or a larger `max_rows` (`max_rows=None` removes the cap). When nothing
+would return more raises `SpiralDBTooManyRowsError`, which says so and gives the ways out:
+`limit=`, `where=`, or a larger `max_rows` (`max_rows=None` removes the cap). It and
+`SpiralDBScanTooLargeError` (below) are `SpiralDBReadTooLargeError`s, importable from
+`orcapod.sources`; the error's `source` is the refused source, so a caller with more to
+say (the job, the step) catches it and adds a note with `add_note`. When nothing
 but `limit=` bounds the read, the source decides before it hands on any row, by counting the
 table's keys. SpiralDB keeps no row count of a keyed table, so the count is a read of one key
 column; it stops one past the cap and is remembered for the version. `as_table()` hands on no
@@ -808,9 +811,8 @@ preview uses one scan to get the rows and leaves the matching total unknown. The
 unrestricted `head()` says `first 10 rows of about 25,000`. On a large table written in
 many overlapping writes, SpiralDB may refuse the count of its keys for its request memory
 budget: the preview then shows its rows and says `first 10 rows; row count not available`.
-Tag columns come first, and
-the line above the table names them. To see more rows, use `as_df()` with a `limit=` or
-`where=` source.
+Tag columns come first, and the line above the table names them. To see more rows, use
+`as_df()` with a `limit=` or `where=` source.
 
 **Restrictions are not part of identity.** `where`, `limit` and `asof` choose rows of the
 same table, so two sources on one table have the same `source_id` and `content_hash`
@@ -1159,7 +1161,7 @@ print(Condition.of(day=day, started=started, recorded=recorded))
   whole table and filters it. Before such a read starts, the source checks SpiralDB's
   estimate of the planned scan against `max_scan_bytes` (512 MiB by default, the
   service's budget for one request) and raises `SpiralDBScanTooLargeError` (a
-  `SourceTooLargeError`) above it, naming the leading key column. Fix that column by an
+  `SpiralDBReadTooLargeError`) above it, naming the leading key column. Fix that column by an
   equality or a one-value membership, or bound it by a range; pass
   `max_scan_bytes=None` to the source for an intended full scan. When SpiralDB gives
   no estimate, the read goes on with a `SpiralDBScanEstimateWarning`. A keyed table
@@ -1204,21 +1206,21 @@ print(Condition.of(day=day, started=started, recorded=recorded))
   key range from the start. Writing a table in fewer writes over disjoint keys (each at
   most 512 MiB, SpiralDB's limit for one write) lets SpiralDB read it in one scan.
 - **The first rows of a large table.** On such a table SpiralDB's work for a request
-  grows with the rows it asks for, and a large enough table refuses even the scan of
-  its key columns. So a read of the first rows (`limit=` with no `where=`, and
-  `head()`) does not start with the key-planned read: it asks SpiralDB directly for the
-  first `n` rows, in batches of at most `n` rows. When SpiralDB refuses a request for its budget, the next
-  request asks for half as many rows and goes on after the last row read, at the same
-  table version, so no row is repeated or left out. When even a request of one row is
-  refused, the rest is read in key-planned pieces that stop at `n` rows, after the last
-  row read, where SpiralDB reads the scan of the first `n` keys; when it refuses that
-  too, the read raises `SpiralDBScanTooLargeError`, naming the table, the limit and the
-  rows read before the refusal (a smaller limit may still read). A key column that takes
-  no key range (a float) cannot go on after a row read: there the read raises at once.
-  Where SpiralDB refuses even a request of one row and a scan of one key, no read gets
-  past it: that needs a change on SpiralDB's side. Such a read neither uses nor sets the
-  table's key-planned mark. `limit=` with `where=` reads as described above, and so does an
-  unrestricted read that only `max_rows` bounds.
+  grows with the rows it asks for, and a large enough table refuses even the scan of its
+  key columns. So a read of the first rows (`limit=` with no `where=`, and `head()`)
+  does not start with the key-planned read: it asks SpiralDB directly for the first `n`
+  rows, in batches of at most `n` rows. When SpiralDB refuses a request for its budget,
+  the next request asks for half as many rows and goes on after the last row read, at
+  the same table version, so no row is repeated or left out. When even a request of one
+  row is refused, the rest is read in key-planned pieces that stop at `n` rows, after
+  the last row read, where SpiralDB reads the scan of the first `n` keys; when it
+  refuses that too, the read raises `SpiralDBScanTooLargeError`, naming the table, the
+  limit and the rows read before the refusal (a smaller limit may still read). A key
+  column that takes no key range (a float) cannot go on after a row read: there the read
+  raises at once. Where SpiralDB refuses even a request of one row and a scan of one
+  key, no read gets past it: that needs a change on SpiralDB's side. Such a read neither
+  uses nor sets the table's key-planned mark. `limit=` with `where=` reads as described
+  above, and so does an unrestricted read that only `max_rows` bounds.
 - **Exact values.** An integer column takes a Python `int`, a float column takes a Python
   `float`, a date column takes a `datetime.date`, and a timestamp column takes a
   `datetime.datetime`. A float column without a logical type also takes a Python `int`.
@@ -1421,6 +1423,38 @@ every depth and metadata. The name is reserved, and listings leave it out.
   raised `TableSchemaError`, until a check accepts the table again.
 - **Joins are type strict.** A key column that is `T` in a recorded table and `T | None` in one
   that is not is an error, not a conversion.
+
+**An intended column change.** Opening a table never records its schema. When a table
+gains columns on purpose outside Orcapod (a program writes it with the SpiralDB SDK
+directly), every read of it is refused (`in the table but not recorded: [...]`) until its
+row is recorded again, explicitly, through a plain (not writable) connector:
+
+<!-- docs-test: skip -->
+```python
+from orcapod.databases import SpiralDBKeyedConnector
+
+with SpiralDBKeyedConnector("my-project-123456", dataset="default") as connector:
+    added = connector.record_table_schema("units")  # e.g. ["quality"]
+```
+
+`record_table_schema` accepts only added columns: every recorded column must still be in the
+table with its type and Vortex encoding, in the same relative order, and the key columns and
+the table's name must be those of its row. The recorded columns keep their nullability and
+metadata; an added column is recorded as SpiralDB reports it, nullable (`T | None`), so the
+table's schema, and with it the hashes of its sources, change, as for any other change of a
+source's schema. It writes the table's new row and a completion marker that fits every row,
+and leaves the other tables' rows as they are. When the columns already match it writes
+nothing and returns an empty list. A removed, retyped, re-encoded or reordered column, a key
+change, a renamed table, a table with no row (a table gets one when
+`SpiralDBTableSource.create` makes it, or when its dataset is migrated) and a record that is
+not complete are refused with `TableSchemaError`, and nothing is written. The one recorded
+schema still reads every version, so a version written before the change (`asof=`) is
+refused after it. Keep one writer of a dataset's schema table at a time (this call,
+`SpiralDBTableSource.create`, the migration script): writers in one process wait for each
+other, writers in several processes do not. After writing, the call reads the schema table
+again and raises `TableSchemaError` if another writer broke its completion marker at the
+same time; the dataset is then refused until its rows and marker fit again, and no
+supported step repairs that yet.
 
 The schema is part of a source's `pipeline_hash` and `content_hash`. So a table that becomes
 recorded with non-nullable columns gets other hashes, as do the nodes built on it: they compute

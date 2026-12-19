@@ -29,9 +29,9 @@ from orcapod.databases.spiraldb_keyed.key_planned import (
     forget_key_planned_tables,
     mark_key_planned,
 )
-from orcapod.errors import SpiralDBScanTooLargeError
+
 from orcapod.pipeline.async_orchestrator import AsyncPipelineOrchestrator
-from orcapod.sources import SpiralDBTableSource
+from orcapod.sources import SpiralDBScanTooLargeError, SpiralDBTableSource
 from orcapod.types import Condition, col, cols
 from tests.test_databases import fake_spiral_sdk
 

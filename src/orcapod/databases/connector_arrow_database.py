@@ -1189,6 +1189,17 @@ class ConnectorArrowDatabase:
     # ── base_path / at ────────────────────────────────────────────────────────
 
     @property
+    def connector(self) -> DBConnectorProtocol:
+        """The connector this database reads and writes through, as given (ITL-2267).
+
+        For inspection: a ``SpiralDBKeyedConnector``'s ``project_id`` and
+        ``service_address()``, any connector's ``to_config()``. A view made with
+        ``at(...)`` returns the same connector. Writing through the connector directly
+        bypasses this database's buffering and checks and is not supported.
+        """
+        return self._connector
+
+    @property
     def base_path(self) -> tuple[str, ...]:
         """The current relative root of this database view (always () for root instances)."""
         report_queue(self._pending_commits)
@@ -1698,6 +1709,20 @@ class ConnectorArrowDatabase:
         *,
         committed_only: bool = False,
     ) -> pa.Table | None:
+        """Read the record stored under ``record_id``, pending rows included.
+
+        Args:
+            record_path: The table's path, relative to this view's ``base_path``.
+            record_id: The record's id (text is encoded as UTF-8).
+            record_id_column: The name to return the record id under; ``None``
+                leaves it out.
+            flush: Whether to flush every pending batch before reading.
+            committed_only: Whether to read committed rows only, leaving pending
+                rows out.
+
+        Returns:
+            The record's rows, or ``None`` when no row has that id.
+        """
         if flush:
             self.flush()
         record_id = coerce_record_id(record_id)
@@ -1748,6 +1773,16 @@ class ConnectorArrowDatabase:
         record_path: tuple[str, ...],
         record_id_column: str | None = None,
     ) -> pa.Table | None:
+        """Read every record of a table: its committed rows, then its pending rows.
+
+        Args:
+            record_path: The table's path, relative to this view's ``base_path``.
+            record_id_column: The name to return the record ids under; ``None``
+                leaves them out.
+
+        Returns:
+            The table's rows, or ``None`` when it holds none.
+        """
         record_key = self._get_record_key(record_path)
         parts: list[pa.Table] = []
 
@@ -1795,6 +1830,18 @@ class ConnectorArrowDatabase:
         record_id_column: str | None = None,
         flush: bool = False,
     ) -> pa.Table | None:
+        """Read the records stored under any of ``record_ids``, pending rows included.
+
+        Args:
+            record_path: The table's path, relative to this view's ``base_path``.
+            record_ids: The records' ids (text is encoded as UTF-8).
+            record_id_column: The name to return the record ids under; ``None``
+                leaves them out.
+            flush: Whether to flush every pending batch before reading.
+
+        Returns:
+            The matching rows, or ``None`` when none matches or no id is given.
+        """
         if flush:
             self.flush()
         ids_list = [coerce_record_id(r) for r in record_ids]
@@ -1823,6 +1870,22 @@ class ConnectorArrowDatabase:
         columns: Collection[str] | None = None,
         committed_only: bool = False,
     ) -> pa.Table | None:
+        """Read the records whose columns hold all the given values.
+
+        Args:
+            record_path: The table's path, relative to this view's ``base_path``.
+            column_values: ``(column, value)`` pairs, or a mapping of them, that a
+                row must all match; column names are those of the stored schema.
+            record_id_column: The name to return the record ids under; ``None``
+                leaves them out.
+            flush: Whether to flush every pending batch before reading.
+            columns: The stored columns to return; ``None`` returns every column.
+            committed_only: Whether to read committed rows only, leaving pending
+                rows out.
+
+        Returns:
+            The matching rows, or ``None`` when none matches.
+        """
         if flush:
             self.flush()
         pairs = (

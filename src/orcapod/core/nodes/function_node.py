@@ -2085,7 +2085,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         self._cached_function_pod: CachedFunctionPod | None = None
 
         # Ephemeral result database (None until set_ephemeral_database() is called by the pipeline)
-        self.ephemeral_result_database: "ArrowDatabaseProtocol | None" = None
+        self._ephemeral_result_database: "ArrowDatabaseProtocol | None" = None
         self._ephemeral_cached_pod: CachedFunctionPod | None = None
 
         # Set by from_descriptor() for a loaded node whose job file records how many
@@ -2489,7 +2489,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                 "_load_status": load_status,
                 "_pipeline_database": new_pipeline_database,
                 "_ephemeral_cached_pod": ephemeral_pod,
-                "ephemeral_result_database": new_ephemeral_database,
+                "_ephemeral_result_database": new_ephemeral_database,
             }
         )
         if pipeline_database is not None:
@@ -2659,7 +2659,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         # FunctionJobNode — ephemeral result database (same defaults as __init__).
         # A loaded node has no function pod, so it never gets an ephemeral pod;
         # _fetch_joined_records reads it to resolve ephemeral pipeline records.
-        node.ephemeral_result_database = None
+        node._ephemeral_result_database = None
         node._ephemeral_cached_pod = None
 
         # Wire databases if provided
@@ -3002,6 +3002,39 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                 self.clear_cache()
                 raise
 
+    @property
+    def pipeline_database(self) -> "ArrowDatabaseProtocol | None":
+        """The database this node writes its pipeline records to, read-only (ITL-2267).
+
+        The ``pipeline_database`` given to ``attach_databases``; in a job, the view
+        of the job's database at the job's name (``database.at(*job.name)``).
+        ``None`` until databases are attached.
+        """
+        return self._pipeline_database
+
+    @property
+    def result_database(self) -> "ArrowDatabaseProtocol | None":
+        """The database this node stores its function results in, read-only (ITL-2267).
+
+        The ``result_database`` given to ``attach_databases`` (in a job, the job's
+        separate result database when it has one), by default
+        ``pipeline_database.at("_result")``.
+        Not the ephemeral database (``ephemeral_result_database``), and not a result
+        database the function pod carries itself (``function_pod(result_database=)``).
+        ``None`` until databases are attached.
+        """
+        cached_pod = self._cached_function_pod
+        return None if cached_pod is None else cached_pod.result_database
+
+    @property
+    def ephemeral_result_database(self) -> "ArrowDatabaseProtocol | None":
+        """The database that holds this node's ephemeral results for the session.
+
+        Read-only: set through ``set_ephemeral_database`` (ITL-2267). ``None`` when
+        none is set.
+        """
+        return self._ephemeral_result_database
+
     def set_ephemeral_database(self, database: "ArrowDatabaseProtocol | None") -> None:
         """Assign or remove the ephemeral result database.
 
@@ -3078,7 +3111,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         self._ephemeral_cached_pod = (
             None if database is None else self._ephemeral_writer(database)
         )
-        self.ephemeral_result_database = database
+        self._ephemeral_result_database = database
 
     def _ephemeral_writer(
         self, database: "ArrowDatabaseProtocol"

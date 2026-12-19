@@ -28,7 +28,9 @@ from orcapod.databases.spiraldb_keyed.key_planned import (
     key_planned_piece_rows,
     mark_key_planned,
 )
-from orcapod.errors import SpiralDBKeyPlannedReadError, SpiralDBScanTooLargeError
+from orcapod.databases.spiraldb_keyed.connector import ScanBudgetExceededError
+from orcapod.errors import SpiralDBKeyPlannedReadError
+from orcapod.sources import SpiralDBScanTooLargeError
 from orcapod.sources import SpiralDBTableSource
 from tests.test_databases import fake_spiral_sdk
 
@@ -233,7 +235,7 @@ class TestARefusedRequest:
     ):
         monkeypatch.setattr(fake_spiral_sdk, "limited_row_budget", 0)
 
-        with pytest.raises(SpiralDBScanTooLargeError) as raised:
+        with pytest.raises(ScanBudgetExceededError) as raised:
             _read(20)
 
         message = str(raised.value)
@@ -258,7 +260,7 @@ class TestARefusedRequest:
         monkeypatch.setattr(fake_spiral_sdk, "limited_row_budget", 4)
 
         with pytest.raises(
-            SpiralDBScanTooLargeError, match=r"ask for fewer rows \(2 were read"
+            ScanBudgetExceededError, match=r"ask for fewer rows \(2 were read"
         ):
             _read(20)
 
@@ -282,7 +284,7 @@ class TestARefusedRequest:
         with SpiralDBKeyedConnector(_PROJECT, "default") as connector:
             batches = connector.lookup_table("floats").scan_batches(limit=20)
             with pytest.raises(
-                SpiralDBScanTooLargeError,
+                ScanBudgetExceededError,
                 match=r"ask for fewer rows \(5 were read before the refusal\)",
             ):
                 list(batches)
@@ -403,7 +405,7 @@ class TestTheKeyPlannedFallback:
         _refuse_direct_requests(monkeypatch)
         monkeypatch.setattr(fake_spiral_sdk, "limited_row_budget", 8)
 
-        with pytest.raises(SpiralDBScanTooLargeError, match="limit=20") as raised:
+        with pytest.raises(ScanBudgetExceededError, match="limit=20") as raised:
             _read(20)
 
         assert isinstance(raised.value.__cause__, SpiralDBKeyPlannedReadError)
@@ -458,6 +460,18 @@ class TestTheSource:
         table = _source(limit=20).as_table()
 
         assert _keys(table) == _first_keys(20)
+
+    def test_a_refused_read_is_the_sources_too_large_error(self, project, monkeypatch):
+        # The connector's internal refusal reaches the caller as the source's own
+        # error, naming the source, with SpiralDB's refusal kept as its cause.
+        _refuse_direct_requests(monkeypatch)
+        monkeypatch.setattr(fake_spiral_sdk, "limited_row_budget", 8)
+        source = _source(limit=20)
+
+        with pytest.raises(SpiralDBScanTooLargeError, match="limit=20") as raised:
+            source.as_table()
+        assert raised.value.source is source
+        assert isinstance(raised.value.__cause__, SpiralDBKeyPlannedReadError)
 
     def test_head_shows_its_rows_when_the_count_is_refused(self, project, budget):
         head = _source().head(20)

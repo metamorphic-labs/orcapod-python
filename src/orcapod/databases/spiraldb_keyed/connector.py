@@ -40,7 +40,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 from typing_extensions import override
 
-from orcapod.databases.spiraldb_keyed import schema_table
+import orcapod.databases.spiraldb_keyed.schema_table as schema_table
 from orcapod.databases.spiraldb_keyed.key_planned import (
     INITIAL_PIECE_ROWS,
     is_budget_refusal,
@@ -72,7 +72,6 @@ from orcapod.errors import (
     NullInNonNullableColumnError,
     SpiralDBKeyPlannedReadError,
     SpiralDBScanEstimateWarning,
-    SpiralDBScanTooLargeError,
     SpiralDBUntrustedServiceError,
     SpiralDBWriteNotSupportedError,
     TableSchemaError,
@@ -729,6 +728,28 @@ def service_address(client: Any) -> str:  # pyright: ignore[reportExplicitAny]  
     client's native handle, as ``_list_keyed_tables`` reads it.
     """
     return str(client._native.api_url)  # pyright: ignore[reportAny]  # no public accessor
+
+
+def default_service_address() -> str:
+    """Return the address of the SpiralDB service a connection without an override reaches.
+
+    That is the service a ``SpiralDBKeyedConnector`` or ``SpiralDBTableSource`` built
+    with no saved ``server.url`` override connects to now, as spiral-sdk configures it
+    from the environment and the saved login. The address is normalized as
+    ``SpiralDBKeyedConnector.service_address()`` normalizes it (scheme and host
+    lower-cased, a default port and a trailing ``/`` dropped), so the two compare
+    equal (ITL-2267). Nothing is read from the service.
+
+    Returns:
+        The normalized service address (an API URL).
+
+    Raises:
+        SpiralDBSignInError: If there is no sign-in (spiral-sdk would have to ask a
+            person to sign in), as a connector raises.
+        ImportError: If spiral-sdk is not installed, or another package provides the
+            ``spiral`` module, as a connector raises.
+    """
+    return normalize_service_address(service_address(_client_for(None).sdk))
 
 
 class TableVersionNotFoundError(LookupError):
@@ -2268,12 +2289,25 @@ def _key_remedy(column: str, schema: pa.Schema) -> str:
     )
 
 
+class ScanBudgetExceededError(ValueError):
+    """A restricted scan with no key range is estimated above its byte bound (ITL-2259).
+
+    Also raised by a read of the first rows (``limit`` with no ``where``) when SpiralDB
+    refuses for its request memory budget even a request of one row and the
+    key-planned read of the rest cannot finish either (ITL-2331); the message names
+    the table, the limit and the rows read before the refusal.
+
+    Raised by ``SpiralDBTable.scan_batches``, which is internal: ``SpiralDBTableSource``
+    raises ``SpiralDBScanTooLargeError`` in its place, naming itself (ITL-2267).
+    """
+
+
 def _require_bounded_scan(
     splits: Sequence[Any] | None, bound: int, leading: str, schema: pa.Schema
 ) -> None:
     """Refuse, or warn about, a restricted scan with no key range (ITL-2259).
 
-    Raises ``SpiralDBScanTooLargeError`` when SpiralDB's estimate of the planned scan
+    Raises ``ScanBudgetExceededError`` when SpiralDB's estimate of the planned scan
     (``_scan_estimate``) is above ``bound``. Refuses only what is certain: when any
     split has no estimate, issues ``SpiralDBScanEstimateWarning`` and lets the read go
     on.
@@ -2297,7 +2331,7 @@ def _require_bounded_scan(
         )
         return
     if estimate > bound:
-        raise SpiralDBScanTooLargeError(
+        raise ScanBudgetExceededError(
             f"the restriction plans no key range on the leading key column "
             f"{leading!r}, so the read would scan the whole table and filter it: "
             f"about {estimate:,} bytes (SpiralDB's estimate), more than "
@@ -2777,7 +2811,7 @@ def _require_key_ranges(
             ) from refusal
 
 
-def _first_rows_refused(limit: int, delivered: int) -> SpiralDBScanTooLargeError:
+def _first_rows_refused(limit: int, delivered: int) -> ScanBudgetExceededError:
     """Return the error of a read of the first rows that cannot go on (ITL-2331).
 
     Args:
@@ -2789,7 +2823,7 @@ def _first_rows_refused(limit: int, delivered: int) -> SpiralDBScanTooLargeError
         if delivered
         else "even a request of one row is refused, so this read cannot continue"
     )
-    return SpiralDBScanTooLargeError(
+    return ScanBudgetExceededError(
         f"SpiralDB refused, above its request memory budget, to read the first "
         f"{limit:,} rows (limit={limit:,}) after {delivered:,} rows; {fewer}"
     )
@@ -3070,7 +3104,7 @@ class SpiralDBTable:
                 table, one scan and key-planned pieces after a refusal.
 
         Raises:
-            SpiralDBScanTooLargeError: If ``where`` names no leading key column and
+            ScanBudgetExceededError: If ``where`` names no leading key column and
                 SpiralDB estimates the scan above ``max_scan_bytes``, or if a read of
                 the first rows cannot finish: SpiralDB refuses for its budget a
                 request of one row and the key-planned read of the rest, or, on a key
@@ -3100,8 +3134,8 @@ class SpiralDBTable:
             # the table's mark neither read nor set (ITL-2331).
             try:
                 yield from self._first_rows(table, reading, columns, limit)
-            except SpiralDBScanTooLargeError as exc:
-                raise SpiralDBScanTooLargeError(
+            except ScanBudgetExceededError as exc:
+                raise ScanBudgetExceededError(
                     f"SpiralDB table {connector._qualified(self._table_name)!r}: {exc}"  # pyright: ignore[reportPrivateUsage]  # owns the handle
                 ) from exc.__cause__
             return
@@ -3182,8 +3216,8 @@ class SpiralDBTable:
                 _require_bounded_scan(
                     splits, max_scan_bytes, key_columns[0], stored_schema
                 )
-            except SpiralDBScanTooLargeError as exc:
-                raise SpiralDBScanTooLargeError(
+            except ScanBudgetExceededError as exc:
+                raise ScanBudgetExceededError(
                     f"SpiralDB table {connector._qualified(self._table_name)!r} under "  # pyright: ignore[reportPrivateUsage]  # owns the handle
                     f"where {where.text()}: {exc}"
                 ) from None
@@ -3291,7 +3325,7 @@ class SpiralDBTable:
             limit: The most rows to read.
 
         Raises:
-            SpiralDBScanTooLargeError: If SpiralDB refuses a request of one row for its
+            ScanBudgetExceededError: If SpiralDB refuses a request of one row for its
                 budget and the key-planned read of the rest cannot finish either (or
                 the key takes no key range), or, on a table whose key takes no key
                 range, a read would go on after a row handed out (only after a
@@ -3398,7 +3432,7 @@ class SpiralDBTable:
             refusal: SpiralDB's refusal of the request of one row.
 
         Raises:
-            SpiralDBScanTooLargeError: If the key-planned read cannot finish either
+            ScanBudgetExceededError: If the key-planned read cannot finish either
                 (its scan of the key columns, or a piece of one key, refused for the
                 budget). Any other failure of the SDK is raised as it is, at once.
         """
@@ -4203,10 +4237,26 @@ class SpiralDBKeyedConnector:
             raise RuntimeError("SpiralDBKeyedConnector is closed")
         require_same_process(self._pid)
 
+    @property
+    def project_id(self) -> str:
+        """The SpiralDB project this connector reads (and, when writable, writes).
+
+        Configuration, not a connection: readable after ``close()`` (ITL-2267).
+        """
+        return self._project_id
+
     def service_address(self) -> str:
-        """Return the address (API URL) of the SpiralDB service this connector reads."""
+        """Return the address (API URL) of the SpiralDB service this connector reads.
+
+        The address is normalized (``normalize_service_address``: scheme and host
+        lower-cased, a default port and a trailing ``/`` dropped), so two spellings of
+        one address compare equal (ITL-2267).
+
+        Raises:
+            RuntimeError: If this connector has been closed.
+        """
         self._require_open()
-        return service_address(self._client)
+        return normalize_service_address(service_address(self._client))
 
     def _writable_tables(self) -> SpiralDBTables | None:
         """The database tables, or ``None`` on a plain connector.
@@ -4452,22 +4502,199 @@ class SpiralDBKeyedConnector:
         with self._service_call("roll back creation of", table_name):
             _http_drop_keyed_table(url, self._client._native.access_token())
 
+    def record_table_schema(self, table_name: str) -> list[str]:
+        """Record a table's current columns after an intended change (ITL-2325).
+
+        A table whose columns differ from its row in the dataset's schema table is
+        refused when it is opened. When columns were added to it on purpose outside
+        Orcapod (written with the SpiralDB SDK directly), this records them: the table's
+        row gets its current columns, and the completion marker is written again over
+        every row, after the new row (in the same append). Every other row is left as
+        it is. Opening a table never records its schema: only this does.
+
+        Only added columns are accepted. Every recorded column keeps its name, type,
+        recorded nullability and Vortex encoding metadata, in the same relative order;
+        an added column is recorded as SpiralDB reports it (nullable, at the top level
+        and in every struct field). The row's ``nullability`` and the marker's plan
+        digest are kept, and ``captured_version`` becomes the table's current version.
+
+        Every version is read with the one recorded schema, so a version written before
+        the change (``asof``) is refused after it, as before.
+
+        Keep one writer of the dataset's schema table at a time (this call,
+        ``SpiralDBTableSource.create``, the migration script): writers in one process
+        are serialized, writers in several processes are not. After its write, the
+        call reads the schema table again and raises when it is no longer complete or
+        does not hold the row just written, as when another writer wrote it at the same
+        time; every read of the dataset is then refused, and no supported step repairs
+        it yet (ITL-2326).
+
+        Args:
+            table_name: Plain table name (no dataset prefix).
+
+        Returns:
+            The added columns, in the table's order; empty, and nothing written, when
+            the table has exactly its recorded columns.
+
+        Raises:
+            SpiralDBTableNotFoundError: If there is no such table.
+            TableSchemaError: If the dataset's schema table is missing, cannot be read
+                or is not complete; if the table has no row in it; if the row is of
+                another table name (the table was renamed) or of other key columns; or
+                if a recorded column was removed, retyped, re-encoded or reordered;
+                or if, after the write, the schema table is not complete or holds
+                another row for the table (another writer at the same time).
+            ValueError: If the name is the reserved schema table, or this connector is
+                writable.
+            RuntimeError: If this connector is closed.
+        """
+        self._require_open()
+        self._refuse_if_writable()
+        self._require_lookup_name(table_name)
+        project, dataset = self._project_id, self._dataset
+        qualified = self._qualified(table_name)
+        with self._source_write_lock():
+            table = _open_keyed_table(
+                self._client, project, dataset, table_name, self._health
+            )
+            if table is None:
+                raise SpiralDBTableNotFoundError(
+                    f"Table not found: {project}.{dataset}.{table_name}"
+                )
+            table_id = str(table.resource_id)
+            with self._service_call("read the schema of", table_name):
+                found: pa.Schema = table.schema()
+            registry = _open_keyed_table(
+                self._client, project, dataset, SCHEMA_TABLE, self._health
+            )
+            unrecorded = (
+                f"it has no row in {SCHEMA_TABLE}, so it is read as SpiralDB reports it "
+                "(UnrecordedTableSchemaWarning). A table gets its row when "
+                "SpiralDBTableSource.create makes it, or when "
+                "scripts/migrate_spiral_schemas.py migrates its dataset; this records "
+                "a change to a table that has one"
+            )
+            with _about_table(qualified):
+                if registry is None:
+                    raise TableSchemaError(unrecorded)
+                with self._service_call("read", SCHEMA_TABLE):
+                    records, marker = schema_table.read_complete_snapshot(
+                        registry, project, dataset
+                    )
+                row = records.get(table_id)
+                if row is None:
+                    raise TableSchemaError(unrecorded)
+                if row.table_name != table_name:
+                    raise TableSchemaError(
+                        f"its row in {SCHEMA_TABLE} is of table {row.table_name!r}, "
+                        "which has this id: the table was renamed since it was "
+                        "recorded, and a rename is not recorded"
+                    )
+                if row.key_columns != tuple(table.key_columns):
+                    raise TableSchemaError(
+                        f"its row in {SCHEMA_TABLE} has key columns "
+                        f"{list(row.key_columns)}, but the table has "
+                        f"{list(table.key_columns)}: a key change is not recorded"
+                    )
+                schema, added = schema_table.schema_with_added_columns(
+                    row.schema, found
+                )
+            if not added:
+                return []
+            record = schema_table.SchemaRow(
+                table_id,
+                table_name,
+                row.key_columns,
+                schema.serialize().to_pybytes(),
+                row.nullability,
+                int(table.version_id),
+            )
+            records[table_id] = record
+            scope = schema_table.Scope(project, dataset, str(marker["plan_digest"]))
+            values = [
+                record.stored(),
+                schema_table.marker_values(scope, records.values()),
+            ]
+            with self._service_call("record the schema of", table_name):
+                _ = registry.append(
+                    pa.Table.from_pylist(values, schema=schema_table.ROW_SCHEMA)
+                )
+            with _about_table(qualified):
+                self._require_recorded(record)
+        return added
+
+    def _require_recorded(self, record: schema_table.SchemaRow) -> None:
+        """Read the schema table again and require it complete, with ``record`` in it.
+
+        Raises:
+            TableSchemaError: If it is not complete or holds another row for the table:
+                another writer wrote it at the same time.
+        """
+        project, dataset = self._project_id, self._dataset
+        registry = _open_keyed_table(
+            self._client, project, dataset, SCHEMA_TABLE, self._health
+        )
+        concurrent = (
+            f"after this write, {SCHEMA_TABLE} %s: another writer wrote it at the "
+            "same time. Every read of the dataset is refused until its rows and "
+            "completion marker fit again; no supported step repairs this yet "
+            "(ITL-2326). Keep one writer of a dataset's schema table at a time"
+        )
+        if registry is None:
+            raise TableSchemaError(concurrent % "is gone")
+        try:
+            with self._service_call("read", SCHEMA_TABLE):
+                records, _ = schema_table.read_complete_snapshot(
+                    registry, project, dataset
+                )
+        except TableSchemaError as exc:
+            raise TableSchemaError(
+                concurrent % f"is not complete ({exc.reason})"
+            ) from exc
+        if records.get(record.table_id) != record:
+            raise TableSchemaError(concurrent % "holds another row for this table")
+
     def get_table_names(self) -> list[str]:
         """Return all table names in this connector's dataset, sorted alphabetically.
 
-        The listing excludes the internal schema table. A table recorded in
-        the schema table that the dataset no longer holds is warned about.
+        SpiralDB's own listing of the dataset's tables (its catalog), reading no table:
+        the dataset's schema table is not read, and its name is left out of the
+        listing. ``check_schema_table`` checks the schema table against this listing.
 
         Raises:
-            TableSchemaError: If the dataset's schema table is not complete.
+            RuntimeError: If this connector has been closed.
+            ValueError: If this connector is writable: list a writable database's
+                tables with ``ConnectorArrowDatabase.list_table_paths``.
 
         Returns:
             Sorted list of plain table name strings (no ``dataset.`` prefix).
         """
         self._require_open()
         self._refuse_if_writable()
-        with self._service_call("list the tables of", "*"):
-            listed = _list_dataset(self._client, self._project_id, self._dataset)
+        listed = self._listed_tables()
+        return sorted(name for name in listed.values() if name != SCHEMA_TABLE)
+
+    def check_schema_table(self) -> None:
+        """Check the dataset's schema table against SpiralDB's listing (ITL-2267).
+
+        Reads SpiralDB's listing of the dataset's tables and, when the dataset holds a
+        schema table, the schema table itself. A table the schema table records that
+        the dataset no longer holds is warned about (``UnrecordedTableSchemaWarning``,
+        once per dataset and set of tables in the process). Orcapod does not call this
+        method itself: reading a table's recorded schema (opening a table) already
+        refuses an incomplete schema table, and a listing (``get_table_names``) reads
+        no schema table.
+
+        Raises:
+            RuntimeError: If this connector has been closed.
+            ValueError: If this connector is writable: its schema table is kept by
+                ``ConnectorArrowDatabase``.
+            TableSchemaError: If the dataset's schema table cannot be read in full or
+                is not complete.
+        """
+        self._require_open()
+        self._refuse_if_writable()
+        listed = self._listed_tables()
         with _about_table(f"{self._project_id}/{self._dataset}"):
             recorded = (
                 (self._schemas.rows() or {}) if SCHEMA_TABLE in listed.values() else {}
@@ -4479,7 +4706,11 @@ class SpiralDBKeyedConnector:
                 f"the {SCHEMA_TABLE} of SpiralDB dataset {self._project_id}/"
                 f"{self._dataset} records tables that the dataset no longer holds: {gone}",
             )
-        return sorted(name for name in listed.values() if name != SCHEMA_TABLE)
+
+    def _listed_tables(self) -> dict[str, str]:
+        """SpiralDB's listing of the dataset's tables: name by table id."""
+        with self._service_call("list the tables of", "*"):
+            return _list_dataset(self._client, self._project_id, self._dataset)
 
     def lookup_table(self, table_name: str) -> SpiralDBTable:
         """Look the table up once, for several items of its metadata (ITL-1350).

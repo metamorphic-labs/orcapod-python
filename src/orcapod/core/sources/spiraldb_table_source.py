@@ -104,6 +104,7 @@ from orcapod.core.streams.arrow_table_stream import (
 from orcapod.core.streams.base import check_head_size
 from orcapod.core.streams.view import StreamView, ViewStatus
 from orcapod.databases.spiraldb_keyed.connector import (
+    ScanBudgetExceededError,
     SpiralDBKeyedConnector,
     SpiralDBTable,
     SpiralDBTableNotFoundError,
@@ -111,7 +112,7 @@ from orcapod.databases.spiraldb_keyed.connector import (
     note_source_create_recovery,
     require_same_process,
 )
-from orcapod.errors import InputValidationError, RowIdentifierError, SourceTooLargeError
+from orcapod.errors import InputValidationError, RowIdentifierError
 from orcapod.system_constants import constants
 from orcapod.types import ColumnConfig, ColumnRef, Condition
 from orcapod.types.condition import (
@@ -137,6 +138,55 @@ request (ITL-2259)."""
 # The most rows a notebook display of the source reads.
 PREVIEW_ROWS = 10
 _INSERT_KEY_BATCH_SIZE = 512
+
+
+class SpiralDBReadTooLargeError(ValueError):
+    """Raised when a read of a ``SpiralDBTableSource`` is refused as too large.
+
+    The base of ``SpiralDBTooManyRowsError`` (more rows than ``max_rows``) and
+    ``SpiralDBScanTooLargeError`` (a scan above ``max_scan_bytes``). The message says
+    what was refused and the ways to read less. A caller that has more context adds
+    it with ``add_note`` (ITL-2267).
+
+    Args:
+        message: What was refused, and the remedies.
+        source: The source whose read was refused.
+    """
+
+    def __init__(self, message: str, *, source: SpiralDBTableSource) -> None:
+        super().__init__(message)
+        self._source = source
+
+    @property
+    def source(self) -> SpiralDBTableSource:
+        """The source whose read was refused (``project_id``, ``table_identifier``)."""
+        return self._source
+
+
+class SpiralDBTooManyRowsError(SpiralDBReadTooLargeError):
+    """Raised when a read of a SpiralDB source would return more rows than ``max_rows``.
+
+    The message gives the number of rows found or expected, the cap, and the ways to
+    read fewer rows or lift the cap.
+    """
+
+
+class SpiralDBScanTooLargeError(SpiralDBReadTooLargeError):
+    """Raised before a restricted SpiralDB read that would scan more than ``max_scan_bytes``.
+
+    Nothing in the restriction fixes or bounds the table's leading key column, so no
+    key range is planned and the whole table is scanned and filtered. The read is
+    refused before any row is read, when SpiralDB's own estimate of the scan is above
+    the bound (ITL-2259). The message names the leading key column, the estimate, the
+    bound, and the remedies: an equality, a one-value membership or a range on that
+    column, or ``max_scan_bytes=None`` for an intended full scan.
+
+    Also raised by a read of the first rows of a keyed table (``limit`` with no
+    ``where``) when SpiralDB refuses for its request memory budget even a request of
+    one row, and the key-planned read of the rest cannot finish either (ITL-2331).
+    That message names the table, the limit and the rows read before the refusal:
+    ask for at most that many.
+    """
 
 
 def _is_positive_int(value: object) -> bool:
@@ -303,7 +353,7 @@ class SpiralDBTableSource(RootSource):
             when the source is built is used for every read of this source object.
         max_rows: The most rows one read may return (default 100,000); ``None``
             removes the cap. A read that would return more raises
-            ``SourceTooLargeError``. A pipeline job keeps every row it processes in
+            ``SpiralDBTooManyRowsError``. A pipeline job keeps every row it processes in
             memory, about 5 KB per row and node.
         batch_rows: The most rows handed on at once while iterating (default 8,192).
             A SpiralDB batch larger than this is held while its slices are handed on.
@@ -750,6 +800,34 @@ class SpiralDBTableSource(RootSource):
     def table_id(self) -> str:
         """SpiralDB's own id of the table this source reads."""
         return self._table_id
+
+    @property
+    def project_id(self) -> str:
+        """The SpiralDB project the table is in, as given (ITL-2267)."""
+        return self._project_id
+
+    @property
+    def table_identifier(self) -> str:
+        """SpiralDB's own full name of the table, ``<project>.<dataset>.<table>``.
+
+        Opaque display text, for messages and logs: callers never parse it. How a
+        table is named depends on the connector and the table format (ITL-2267).
+        """
+        return f"{self._project_id}.{self._dataset}.{self._table_name}"
+
+    def service_address(self) -> str:
+        """Return the address (API URL) of the SpiralDB service this source reads.
+
+        As ``SpiralDBKeyedConnector.service_address`` gives it: normalized, so two
+        spellings of one address compare equal. A method, not a property: it may
+        open this source's connector, which needs a sign-in (ITL-2267).
+
+        Raises:
+            RuntimeError: If this source has been closed.
+            SpiralDBSignInError: If the connector must be opened and no sign-in is
+                available.
+        """
+        return self._connector().service_address()
 
     # -------------------------------------------------------------------------
     # Restriction (ITL-1218)
@@ -1427,15 +1505,27 @@ class SpiralDBTableSource(RootSource):
         self._update_modified_time()
         return True
 
-    def _too_large(self, found: str) -> SourceTooLargeError:
+    def _too_large(self, found: str) -> SpiralDBTooManyRowsError:
         """Return the error for a read that goes over ``max_rows``."""
-        return SourceTooLargeError(
+        return SpiralDBTooManyRowsError(
             f"SpiralDB table {self._qualified!r}: {found}, more than "
             f"max_rows={self._max_rows}{self._under_condition()}. Read fewer rows "
             "with limit=<n> or a narrower where= or where(...) (equalities, memberships, and ranges "
             "such as col(c) >= start, col(c) < stop), or raise max_rows "
-            "(max_rows=None removes the cap; a pipeline job keeps every row in memory)."
+            "(max_rows=None removes the cap; a pipeline job keeps every row in memory).",
+            source=self,
         )
+
+    def _scan_refusals_named(
+        self, batches: Iterator[pa.RecordBatch]
+    ) -> Generator[pa.RecordBatch, None, None]:
+        """Yield ``batches``, raising a refused scan as this source's error (ITL-2267)."""
+        try:
+            yield from batches
+        except ScanBudgetExceededError as exc:
+            # The cause, if any, is SpiralDB's refusal behind a refused read of the
+            # first rows (ITL-2331); an estimate above the bound has none.
+            raise SpiralDBScanTooLargeError(str(exc), source=self) from exc.__cause__
 
     def _under_condition(self) -> str:
         """Return `` under where <condition>`` for a restricted source, else nothing."""
@@ -1479,7 +1569,7 @@ class SpiralDBTableSource(RootSource):
             count_first: As for ``_read_batches``.
 
         Raises:
-            SourceTooLargeError: If the read would return, or returns, more than
+            SpiralDBTooManyRowsError: If the read would return, or returns, more than
                 ``max_rows`` rows.
             ValueError: If a batch's columns differ from the source's schema, or a
                 key column holds a null.
@@ -1533,9 +1623,10 @@ class SpiralDBTableSource(RootSource):
                 (``SpiralDBTable.scan_batches``); ``None`` for none (``head()``).
 
         Raises:
-            SourceTooLargeError: If the read would return, or returns, more than
-                ``max_rows`` rows, or (``SpiralDBScanTooLargeError``) would scan more
-                than ``max_scan_bytes``.
+            SpiralDBTooManyRowsError: If the read would return, or returns, more than
+                ``max_rows`` rows.
+            SpiralDBScanTooLargeError: If the read would scan more than
+                ``max_scan_bytes``.
             ValueError: If a batch's columns differ from the source's schema, or a
                 key column holds a null.
         """
@@ -1587,14 +1678,17 @@ class SpiralDBTableSource(RootSource):
             if table_columns is not None
             else (None if self._read_columns is None else list(self._read_columns))
         )
-        scanned_batches = table.scan_batches(
-            where=None if self._condition.is_empty else self._condition,
-            limit=scan_limit,
-            asof=asof,
-            columns=read_columns,
-            max_scan_bytes=max_scan_bytes,
-            # One row past the cap is a read of the whole table, not of its first rows.
-            limit_bounds_whole_read=scan_limit != limit,
+        scanned_batches = self._scan_refusals_named(
+            table.scan_batches(
+                where=None if self._condition.is_empty else self._condition,
+                limit=scan_limit,
+                asof=asof,
+                columns=read_columns,
+                max_scan_bytes=max_scan_bytes,
+                # One row past the cap is a read of the whole table, not of its
+                # first rows.
+                limit_bounds_whole_read=scan_limit != limit,
+            )
         )
         if self._coalesce_batches:
             scanned_batches = _coalesced(scanned_batches, self._batch_rows)

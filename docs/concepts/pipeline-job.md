@@ -910,6 +910,44 @@ print(published_job.publication == publication, published_sources.publication ==
 print(loaded.publication)
 # None
 ```
+`job.to_json()` returns the JSON document `job.save(path)` writes. To check a
+document before it is stored or loaded, give `publish` or `load` a `validator`: a
+function called with the exact JSON document, before anything is written (by
+`publish`, the document it is about to store) or rebuilt (by `load`, the stored
+document, before any source or database is opened). Whatever it raises stops the
+call and reaches you unchanged; what it returns is ignored. The document it saw is
+the one stored or loaded, so a change to the job made after the check changes
+nothing stored.
+
+```python
+import json
+
+checked = []
+
+
+def check(document: str) -> None:
+    saved = json.loads(document)
+    if "bmi" not in {node["label"] for node in saved["pipeline"]["nodes"].values()}:
+        raise ValueError("this job has no bmi step")
+    checked.append(document)
+
+
+checked_job = reader.load(publication.name, database=database, validator=check)
+print(len(checked), checked_job.publication == publication)
+# 1 True
+
+
+def refuse(document: str) -> None:
+    raise ValueError("not reviewed yet")
+
+
+try:
+    reader.load(publication.name, database=database, validator=refuse)
+except ValueError as error:
+    print(error)
+# not reviewed yet
+```
+
 A change confined to the run ID, status, unbound-source list, or advisory row
 counts keeps the same version. So does a change of restriction: by default
 `publish` saves each source without its run restriction (a `where()` subset, a

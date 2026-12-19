@@ -13,7 +13,12 @@ from .polling_source import PollingSource
 from .provisional import PROVISIONAL_SOURCES
 from .source_registry import GLOBAL_SOURCE_REGISTRY, SourceRegistry
 from .source_proxy import SourceProxy
-from .spiraldb_table_source import SpiralDBTableSource
+from .spiraldb_table_source import (
+    SpiralDBReadTooLargeError,
+    SpiralDBScanTooLargeError,
+    SpiralDBTableSource,
+    SpiralDBTooManyRowsError,
+)
 from .sqlite_table_source import SQLiteTableSource
 from .postgresql_table_source import PostgreSQLTableSource
 
@@ -33,7 +38,10 @@ __all__ = [
     "PROVISIONAL_SOURCES",
     "SourceProxy",
     "SourceRegistry",
+    "SpiralDBReadTooLargeError",
+    "SpiralDBScanTooLargeError",
     "SpiralDBTableSource",
+    "SpiralDBTooManyRowsError",
     "SQLiteTableSource",
     "PostgreSQLTableSource",
     "GLOBAL_SOURCE_REGISTRY",
