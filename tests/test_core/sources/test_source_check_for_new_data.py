@@ -252,7 +252,9 @@ def test_spiral_new_version_is_pinned_without_reading_rows(spiral: Any) -> None:
     before = source.last_modified
     spiral.table("default.t").write(_rows([3]))
     scans = len(fake_spiral_sdk.scan_log)
-    assert source.check_for_new_data() is True  # no SourceTooLargeError: no row read
+    assert (
+        source.check_for_new_data() is True
+    )  # no SpiralDBTooManyRowsError: no row read
     assert len(fake_spiral_sdk.scan_log) == scans
     assert source.last_modified is not None and before is not None
     assert source.last_modified > before

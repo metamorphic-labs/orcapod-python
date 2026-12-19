@@ -1254,6 +1254,20 @@ class SideEffectJobNode(RunHoldingNode, SideEffectNode):
             exc.add_context(node_label=self.label)
             raise
 
+    @property
+    def invocation_log_database(self) -> ArrowDatabaseProtocol | None:
+        """The database this node keeps its invocation log (``tdb_v2``) in.
+
+        In a job it is the job's view at ``job.database.at(*job.name)``; the log's
+        table is at the node's own path within it. Read-only: set through
+        ``attach_databases``. A load-only run delivers nothing, so it neither reads nor
+        writes the log; the attached database stays as it is (ITL-2267).
+
+        Returns:
+            The attached database, or ``None`` until databases are attached.
+        """
+        return self._pipeline_database
+
     def attach_databases(
         self,
         pipeline_database: ArrowDatabaseProtocol | None = None,

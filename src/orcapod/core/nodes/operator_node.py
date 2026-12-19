@@ -1152,6 +1152,17 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
         ``attach_databases``, ``CacheMode.OFF`` until then."""
         return self._cache_mode
 
+    @property
+    def cache_database(self) -> ArrowDatabaseProtocol | None:
+        """The database this node keeps its output cache in, read-only (ITL-2267).
+
+        The ``pipeline_database`` given to ``attach_databases``; in a job, the view
+        of the job's database at the job's name (``database.at(*job.name)``). The
+        cache is written only when ``cache_mode`` is ``LOG`` or
+        ``REPLAY``. ``None`` until databases are attached.
+        """
+        return self._pipeline_database
+
     # ------------------------------------------------------------------
     # as_node — return the lightweight OperatorNode equivalent
     # ------------------------------------------------------------------

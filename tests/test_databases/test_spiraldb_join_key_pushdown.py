@@ -28,12 +28,16 @@ from orcapod.errors import (
     InputValidationError,
     RowFailuresWarning,
     RowIdentifierError,
-    SourceTooLargeError,
-    SpiralDBScanTooLargeError,
 )
 from orcapod.pipeline import AsyncPipelineOrchestrator, SyncPipelineOrchestrator
 from orcapod.pipeline import key_demand
-from orcapod.sources import ArrowTableSource, DictSource, SpiralDBTableSource
+from orcapod.sources import (
+    ArrowTableSource,
+    DictSource,
+    SpiralDBScanTooLargeError,
+    SpiralDBTableSource,
+    SpiralDBTooManyRowsError,
+)
 from orcapod.types import CacheMode, Condition, col, cols
 from tests.test_databases import fake_spiral_sdk as fake
 
@@ -402,7 +406,7 @@ def test_pushdown_preserves_the_sources_row_cap(project: Any, route: Route) -> N
         SyncPipelineOrchestrator if route == "sync" else AsyncPipelineOrchestrator
     )
     for pushdown in (True, False):
-        with pytest.raises(SourceTooLargeError, match="max_rows=100"):
+        with pytest.raises(SpiralDBTooManyRowsError, match="max_rows=100"):
             job.run(orchestrator=orchestrator_type(join_key_pushdown=pushdown))
 
 

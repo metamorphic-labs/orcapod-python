@@ -782,8 +782,11 @@ hashes, `explain()` and a `head(0)` that asks for no row hash, and a step built 
 are read.
 
 **The row cap.** One read returns at most `max_rows` rows (default 100,000). A read that
-would return more raises `SourceTooLargeError`, which says so and gives the ways out:
-`limit=`, `where=`, or a larger `max_rows` (`max_rows=None` removes the cap). When nothing
+would return more raises `SpiralDBTooManyRowsError`, which says so and gives the ways out:
+`limit=`, `where=`, or a larger `max_rows` (`max_rows=None` removes the cap). It and
+`SpiralDBScanTooLargeError` (below) are `SpiralDBReadTooLargeError`s, importable from
+`orcapod.sources`; the error's `source` is the refused source, so a caller with more to
+say (the job, the step) catches it and adds a note with `add_note`. When nothing
 but `limit=` bounds the read, the source decides before it hands on any row, by counting the
 table's keys. SpiralDB keeps no row count of a keyed table, so the count is a read of one key
 column; it stops one past the cap and is remembered for the version. `as_table()` hands on no
@@ -1156,7 +1159,7 @@ print(Condition.of(day=day, started=started, recorded=recorded))
   whole table and filters it. Before such a read starts, the source checks SpiralDB's
   estimate of the planned scan against `max_scan_bytes` (512 MiB by default, the
   service's budget for one request) and raises `SpiralDBScanTooLargeError` (a
-  `SourceTooLargeError`) above it, naming the leading key column. Fix that column by an
+  `SpiralDBReadTooLargeError`) above it, naming the leading key column. Fix that column by an
   equality or a one-value membership, or bound it by a range; pass
   `max_scan_bytes=None` to the source for an intended full scan. When SpiralDB gives
   no estimate, the read goes on with a `SpiralDBScanEstimateWarning`. A keyed table

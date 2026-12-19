@@ -7,7 +7,7 @@ import json
 import logging
 import os
 import threading
-from collections.abc import Mapping, Set
+from collections.abc import Callable, Mapping, Set
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from io import StringIO
@@ -258,6 +258,30 @@ def _without_run_restrictions(
     return json.dumps(document, indent=2), document
 
 
+def _validate(validator: Callable[[str], object] | None, document: str) -> None:
+    """Give ``document`` to the caller's ``validator``, when one is given (ITL-2267).
+
+    Its return value is ignored; what it raises propagates unchanged.
+    """
+    if validator is not None:
+        _ = validator(document)
+
+
+def _validate_if_other(
+    validator: Callable[[str], object] | None, candidate: str, stored: str
+) -> None:
+    """Validate ``stored`` too when it is not the candidate the validator passed.
+
+    Publications are told apart by their comparison hash, which leaves out run
+    metadata, so the publication ``publish`` returns can be an equivalent one (stored
+    earlier, or by another publisher that won the version) whose stored document
+    differs from the candidate. Giving that document to the validator as well means
+    every publication ``publish`` returns stores a document the validator passed.
+    """
+    if stored != candidate:
+        _validate(validator, stored)
+
+
 def _document_hash(saved_text: str) -> ContentHash:
     """Hash the saved document in the form publications are compared in.
 
@@ -373,6 +397,14 @@ def _decoded_publication(
         raise _unreadable_publication(name, version) from exc
 
 
+def _stored_document(name: tuple[str, ...], version: int, row: pa.Table) -> str:
+    """The saved job document of one stored publication row, as stored."""
+    document = row[_SAVED_JOB][0].as_py()
+    if not isinstance(document, str):
+        raise _unreadable_publication(name, version)
+    return document
+
+
 def _unreadable_publication(name: tuple[str, ...], version: object) -> RuntimeError:
     """The refusal of a listed publication whose saved job cannot be read."""
     return RuntimeError(
@@ -407,6 +439,11 @@ class PipelineRepository:
         # remains eligible for another attempt.
         self._refused_versions: dict[_RetryKey, int] = {}
         self._old_layouts_reported: bool = False
+
+    @property
+    def database(self) -> ArrowDatabaseProtocol:
+        """The database this repository keeps its publications in, as given (ITL-2267)."""
+        return self._database
 
     def _record_id(self, name: tuple[str, ...], version: int) -> bytes:
         """Encode a unique key across data contexts, names and versions."""
@@ -470,6 +507,7 @@ class PipelineRepository:
         description: str | None = None,
         *,
         keep_restrictions: bool = False,
+        validator: Callable[[str], object] | None = None,
     ) -> PipelinePublication:
         """Publish a saved snapshot and return its publication.
 
@@ -497,6 +535,22 @@ class PipelineRepository:
                 them; a version of its own when they differ from the latest
                 publication's. Default ``False``: every restriction but a
                 defining one is left out.
+            validator: Keyword-only. Called with the JSON document Orcapod is
+                about to store, before anything is written: the job's
+                ``to_json()`` with its run restrictions left out unless
+                ``keep_restrictions`` (or, when an earlier failed attempt of this
+                publish is written again, that attempt's document). That exact
+                document is then stored, so a change to the job made after the
+                call (a rebind) changes nothing stored. A raise publishes nothing
+                and propagates unchanged; the return value is ignored. The
+                publication returned can be an equivalent one (publications are
+                compared without run metadata): one that already exists, or one
+                another publisher stored first at the chosen version. When its
+                stored document differs from the candidate, the validator is called
+                with that stored document too, before it is returned, so every
+                publication returned stores a document the validator passed; a
+                raise then refuses the publish (the equivalent publication stays).
+                ``None`` (default): no check (ITL-2267).
 
         Raises:
             PipelinePublicationConflictError: If another writer stored a
@@ -510,7 +564,12 @@ class PipelineRepository:
                 then.
         """
         publication = self._publish(
-            job, name, author, description, keep_restrictions=keep_restrictions
+            job,
+            name,
+            author,
+            description,
+            keep_restrictions=keep_restrictions,
+            validator=validator,
         )
         # The job records what it was last published as (ITL-2260). Kept in this
         # one place so that the publish-side record can be dropped on its own.
@@ -525,6 +584,7 @@ class PipelineRepository:
         description: str | None,
         *,
         keep_restrictions: bool,
+        validator: Callable[[str], object] | None,
     ) -> PipelinePublication:
         """Publish a saved snapshot and return its publication (see ``publish``)."""
         job._refuse_if_interrupted("publish")  # pyright: ignore[reportPrivateUsage]  # a marked job may be partly changed (ITL-2208, ITL-2210)
@@ -544,6 +604,10 @@ class PipelineRepository:
         latest = self._latest(name, for_publish=True)
         retry_key = (name, job_hash, document_hash)
         if latest is not None and _committed(latest) == (job_hash, document_hash):
+            _validate(validator, saved_text)
+            self._validate_stored(
+                validator, saved_text, name, cast(int, latest[_VERSION])
+            )
             _ = self._retries.pop(retry_key, None)
             _ = self._refused_versions.pop(retry_key, None)
             return _publication_from_row(latest, source_slots=_source_slots(document))
@@ -560,15 +624,23 @@ class PipelineRepository:
                 committed = _committed(row)
                 self._retire_refused_retries(name, {attempted_version: committed})
                 if committed == (job_hash, document_hash):
+                    _validate(validator, saved_text)
+                    _validate_if_other(
+                        validator, saved_text, cast(str, row[_SAVED_JOB])
+                    )
                     _ = self._retries.pop(retry_key, None)
                     _ = self._refused_versions.pop(retry_key, None)
                     return _publication_from_row(row)
         _ = self._refused_versions.pop(retry_key, None)
         if retry is not None:
             original, original_text = retry
-            return self._write_publication(
+            # The document of the earlier attempt is the one stored again.
+            _validate(validator, original_text)
+            written, stored = self._write_publication(
                 replace(original, version=version), original_text
             )
+            _validate_if_other(validator, original_text, stored)
+            return written
 
         function_nodes = tuple(
             sorted(
@@ -589,18 +661,52 @@ class PipelineRepository:
             author=author,
             description=description,
         )
-        return self._write_publication(publication, saved_text)
+        _validate(validator, saved_text)
+        written, stored = self._write_publication(publication, saved_text)
+        _validate_if_other(validator, saved_text, stored)
+        return written
+
+    def _validate_stored(
+        self,
+        validator: Callable[[str], object] | None,
+        candidate: str,
+        name: tuple[str, ...],
+        version: int,
+    ) -> None:
+        """Validate the stored document of an existing equivalent publication.
+
+        Used where ``publish`` returns the latest publication without writing, whose
+        metadata row carries no saved document: it is read here, and only when a
+        validator is given (see ``_validate_if_other``).
+
+        Raises:
+            RuntimeError: If the publication is listed but its document cannot be
+                read, so the validator cannot check it.
+        """
+        if validator is None:
+            return
+        rows = self._publication_rows(name, version)
+        if rows is None or not rows.num_rows:
+            # Listed, yet its document cannot be read: it cannot be checked, so it is
+            # not returned unchecked.
+            raise _unreadable_publication(name, version)
+        _validate_if_other(validator, candidate, cast(str, rows[_SAVED_JOB][0].as_py()))
 
     def _write_publication(
         self, publication: PipelinePublication, saved_text: str
-    ) -> PipelinePublication:
-        """Stage one candidate and resolve its outcome from committed storage."""
+    ) -> tuple[PipelinePublication, str]:
+        """Stage one candidate and resolve its outcome from committed storage.
+
+        Returns the committed publication and the document its row stores, read by
+        the readback that resolved the write (the candidate's, or an equivalent one
+        another publisher stored first at that version).
+        """
         with _publication_write_lock:
             return self._write_publication_now(publication, saved_text)
 
     def _write_publication_now(
         self, publication: PipelinePublication, saved_text: str
-    ) -> PipelinePublication:
+    ) -> tuple[PipelinePublication, str]:
         """Write one candidate while holding the process's publication lock."""
         record_id = self._record_id(publication.name, publication.version)
         document_hash = _document_hash(saved_text).to_string()
@@ -702,7 +808,7 @@ class PipelineRepository:
             raise PipelinePublicationConflictError(
                 f"{location} was written by another publisher. Publish again to retry."
             )
-        return _publication_from_row(row)
+        return _publication_from_row(row), cast(str, row[_SAVED_JOB])
 
     def _retire_refused_retries(
         self,
@@ -798,6 +904,7 @@ class PipelineRepository:
         read_only: Literal[False] = False,
         database: ArrowDatabaseProtocol | None = None,
         result_database: ArrowDatabaseProtocol | None = None,
+        validator: Callable[[str], object] | None = None,
     ) -> PipelineJob: ...
 
     @overload
@@ -809,6 +916,7 @@ class PipelineRepository:
         read_only: Literal[True],
         database: ArrowDatabaseProtocol | None = None,
         result_database: ArrowDatabaseProtocol | None = None,
+        validator: Callable[[str], object] | None = None,
     ) -> SourceOnlyPipelineJob: ...
 
     @overload
@@ -820,6 +928,7 @@ class PipelineRepository:
         read_only: bool,
         database: ArrowDatabaseProtocol | None = None,
         result_database: ArrowDatabaseProtocol | None = None,
+        validator: Callable[[str], object] | None = None,
     ) -> PipelineJob | SourceOnlyPipelineJob: ...
 
     def load(
@@ -830,6 +939,7 @@ class PipelineRepository:
         read_only: bool = False,
         database: ArrowDatabaseProtocol | None = None,
         result_database: ArrowDatabaseProtocol | None = None,
+        validator: Callable[[str], object] | None = None,
     ) -> PipelineJob | SourceOnlyPipelineJob:
         """Load a published job with the same rules as `PipelineJob.load`.
 
@@ -847,6 +957,11 @@ class PipelineRepository:
                 keyed SpiralDB repository database.
             database: Optional override for the job's database binding.
             result_database: Optional override for the job's result database binding.
+            validator: Keyword-only. Called with the publication's stored JSON
+                document before any source or database is rebuilt; that exact
+                document is then loaded. A raise loads nothing and propagates
+                unchanged; the return value is ignored. ``None`` (default): no
+                check (ITL-2267).
 
         Returns:
             A `PipelineJob` by default, or a `SourceOnlyPipelineJob` when
@@ -857,11 +972,14 @@ class PipelineRepository:
         Raises:
             KeyError: If the name or requested version has no publication.
             ValueError: If the name or version is invalid, or the job cannot be loaded.
+            RuntimeError: If the stored document cannot be read.
         """
         name, ver, row = self._publication_row(name, ver)
+        document = _stored_document(name, ver, row)
+        _validate(validator, document)
         try:
             job = PipelineJob._load_saved_job(
-                StringIO(cast(str, row[_SAVED_JOB][0].as_py())),
+                StringIO(document),
                 database=database,
                 result_database=result_database,
                 read_only=read_only,
@@ -909,12 +1027,34 @@ class PipelineRepository:
         name, ver, row = self._publication_row(name, ver)
         return _decoded_publication(name, ver, row)
 
+    def read_json(self, name: str | tuple[str, ...], ver: int | None = None) -> str:
+        """Return the stored JSON document of one publication.
+
+        The text is exactly what ``load`` rebuilds the job from and what its
+        ``validator`` is given (ITL-2267). A later publish never changes the
+        document of an earlier version.
+
+        Args:
+            name: Pipeline name as a string or tuple of name components.
+            ver: Publication to read. Defaults to the latest version.
+
+        Returns:
+            The publication's saved job document, as stored.
+
+        Raises:
+            KeyError: If the name or requested version has no publication.
+            ValueError: If the name or version is invalid.
+            RuntimeError: If the stored publication cannot be read.
+        """
+        name, ver, row = self._publication_row(name, ver)
+        return _stored_document(name, ver, row)
+
     def _saved_publication(
         self, name: str | tuple[str, ...], ver: int | None
     ) -> tuple[tuple[str, ...], int, str]:
         """Return the name, version, and saved job text of a publication."""
         name, ver, row = self._publication_row(name, ver)
-        return name, ver, cast(str, row[_SAVED_JOB][0].as_py())
+        return name, ver, _stored_document(name, ver, row)
 
     def _publication_row(
         self, name: str | tuple[str, ...], ver: int | None

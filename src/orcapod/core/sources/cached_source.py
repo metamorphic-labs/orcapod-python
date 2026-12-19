@@ -711,6 +711,15 @@ class CachedSource(RootSource):
         return self._source
 
     @property
+    def cache_database(self) -> ArrowDatabaseProtocol:
+        """The database this cache keeps its table in, read-only (ITL-2267).
+
+        The database given to ``RootSource.cached(cache_database=...)`` or to the
+        constructor; ``cache_path`` is the table's path in it. Always present.
+        """
+        return self._cache_database
+
+    @property
     def live_source_inputs(self) -> tuple[StreamProtocol, ...]:
         """A cache can read its wrapped source live."""
         return (self._source,)

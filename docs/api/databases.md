@@ -32,6 +32,8 @@ the underlying database classes (ITL-1539), so its public form may change.
 
 ::: orcapod.databases.SpiralDBKeyedConnector
 
+::: orcapod.databases.spiraldb_keyed.default_service_address
+
 ::: orcapod.databases.write_lock.WriteLock
 
 ::: orcapod.databases.write_lock.WriteLockHandle

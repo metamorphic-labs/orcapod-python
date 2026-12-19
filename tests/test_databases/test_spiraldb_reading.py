@@ -304,8 +304,11 @@ def test_a_recorded_table_warns_nothing(project: Any) -> None:
 def test_a_recorded_table_that_is_gone_is_warned_about(project: Any) -> None:
     fake.migrate("p", {"units": _WRITTEN})
     project.drop_table("default.swapped")
+    connector = SpiralDBKeyedConnector("p")
+    # The listing reads no schema table; the check does (ITL-2267).
+    assert connector.get_table_names() == ["units"]
     with pytest.warns(UnrecordedTableSchemaWarning, match="no longer holds.*swapped"):
-        assert SpiralDBKeyedConnector("p").get_table_names() == ["units"]
+        connector.check_schema_table()
 
 
 # ------------------------------------------------------------------ a row that disagrees

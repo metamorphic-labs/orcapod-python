@@ -116,26 +116,6 @@ class RecursiveTypeError(TypeError):
     """
 
 
-class SourceTooLargeError(ValueError):
-    """Raised when a read of a source would return more rows than its ``max_rows``.
-
-    The message gives the number of rows found or expected, the cap, and the ways to
-    read fewer rows or lift the cap.
-    """
-
-
-class SpiralDBScanTooLargeError(SourceTooLargeError):
-    """Raised before a restricted SpiralDB read that would scan more than ``max_scan_bytes``.
-
-    Nothing in the restriction fixes or bounds the table's leading key column, so no
-    key range is planned and the whole table is scanned and filtered. The read is
-    refused before any row is read, when SpiralDB's own estimate of the scan is above
-    the bound (ITL-2259). The message names the leading key column, the estimate, the
-    bound, and the remedies: an equality, a one-value membership or a range on that
-    column, or ``max_scan_bytes=None`` for an intended full scan.
-    """
-
-
 class SpiralDBScanEstimateWarning(UserWarning):
     """A restricted SpiralDB read scans the whole table, and its size is not known.
 
